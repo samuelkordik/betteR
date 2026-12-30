@@ -68,19 +68,41 @@ pub struct Scan {
     pub quote: Option<Quote>,
     /// The text ends in a `#` comment.
     pub comment: bool,
+    /// The text ends in an unclosed `%...%` special infix operator.
+    pub special: bool,
 }
 
-/// Scans `text`. A closing bracket closes the innermost open bracket only if
-/// it matches it; a stray one is ignored.
-pub fn scan(text: &str) -> Scan {
-    let mut state = Scan::default();
+#[derive(Default)]
+struct LexState {
+    quote: Option<Quote>,
+    comment: bool,
+    special: bool,
+}
+
+/// Walks `text`, skipping strings, backtick names, `#` comments and `%...%`
+/// special infix operators, and invokes `on_code` for each remaining character
+/// until it returns `false` or the text ends.
+fn lex(text: &str, mut on_code: impl FnMut(usize, char) -> bool) -> LexState {
+    let mut state = LexState::default();
     let mut chars = text.char_indices();
-    // The character before the current one, outside strings and comments.
+    // The character before the current one, outside strings, comments and special operators.
     let mut prev: Option<char> = None;
     let mut before_prev: Option<char> = None;
     while let Some((i, c)) = chars.next() {
         if state.comment {
-            state.comment = c != '\n';
+            if c == '\n' {
+                state.comment = false;
+                before_prev = prev;
+                prev = Some(c);
+            }
+            continue;
+        }
+        if state.special {
+            if c == '%' || c == '\n' {
+                state.special = false;
+                before_prev = prev;
+                prev = Some(c);
+            }
             continue;
         }
         match &state.quote {
@@ -89,6 +111,8 @@ pub fn scan(text: &str) -> Scan {
                     chars.next();
                 } else if c == *q {
                     state.quote = None;
+                    before_prev = prev;
+                    prev = Some(c);
                 }
                 continue;
             },
@@ -98,7 +122,10 @@ pub fn scan(text: &str) -> Scan {
                     for _ in 1..close.chars().count() {
                         chars.next();
                     }
+                    let last = close.chars().last();
                     state.quote = None;
+                    before_prev = prev;
+                    prev = last;
                 }
                 continue;
             },
@@ -111,24 +138,80 @@ pub fn scan(text: &str) -> Scan {
             },
             '`' => state.quote = Some(Quote::Plain(c)),
             '#' => state.comment = true,
-            '(' | '[' | '{' => state.brackets.push(Bracket { open: c, at: i, commas: 0, arg_start: i + 1 }),
+            '%' => state.special = true,
+            _ => {
+                if !on_code(i, c) {
+                    break;
+                }
+            },
+        }
+        before_prev = prev;
+        prev = Some(c);
+    }
+    state
+}
+
+/// Scans `text`. A closing bracket closes the innermost open bracket only if
+/// it matches it; a stray one is ignored.
+pub fn scan(text: &str) -> Scan {
+    let mut brackets: Vec<Bracket> = Vec::new();
+    let state = lex(text, |i, c| {
+        match c {
+            '(' | '[' | '{' => brackets.push(Bracket { open: c, at: i, commas: 0, arg_start: i + 1 }),
             ')' | ']' | '}' => {
-                if state.brackets.last().is_some_and(|b| b.close() == c) {
-                    state.brackets.pop();
+                if brackets.last().is_some_and(|b| b.close() == c) {
+                    brackets.pop();
                 }
             },
             ',' => {
-                if let Some(top) = state.brackets.last_mut() {
+                if let Some(top) = brackets.last_mut() {
                     top.commas += 1;
                     top.arg_start = i + 1;
                 }
             },
             _ => {},
         }
-        before_prev = prev;
-        prev = Some(c);
-    }
-    state
+        true
+    });
+    Scan { brackets, quote: state.quote, comment: state.comment, special: state.special }
+}
+
+/// Byte ranges of the top-level arguments inside the `(` at `open`, up to its
+/// matching `)` or the end of `text`.
+pub fn arg_spans(text: &str, open: usize) -> Vec<(usize, usize)> {
+    let Some(rest) = text.get(open + 1..) else {
+        return Vec::new();
+    };
+    let base = open + 1;
+    let mut spans = Vec::new();
+    let mut nested: Vec<char> = Vec::new();
+    let mut arg_start = base;
+    let mut closed_at = None;
+    lex(rest, |i, c| {
+        let abs = base + i;
+        match c {
+            '(' => nested.push(')'),
+            '[' => nested.push(']'),
+            '{' => nested.push('}'),
+            ')' if nested.is_empty() => {
+                closed_at = Some(abs);
+                return false;
+            },
+            ')' | ']' | '}' => {
+                if nested.last() == Some(&c) {
+                    nested.pop();
+                }
+            },
+            ',' if nested.is_empty() => {
+                spans.push((arg_start, abs));
+                arg_start = abs + 1;
+            },
+            _ => {},
+        }
+        true
+    });
+    spans.push((arg_start, closed_at.unwrap_or(text.len())));
+    spans
 }
 
 /// After `r"`, the dashes and bracket that open a raw string, as the
@@ -189,5 +272,39 @@ mod tests {
         let s = scan("f(a, g(b, c), ");
         assert_eq!(s.brackets.len(), 1);
         assert_eq!((s.brackets[0].commas, s.brackets[0].arg_start), (2, 13));
+    }
+
+    #[test]
+    fn special_infix_operators_hide_syntax_characters() {
+        // Complete forms: commas, brackets, quotes, comments and backslashes inside %...%.
+        let s = scan("f(x %,% y, z");
+        assert_eq!((s.brackets.len(), s.brackets[0].commas, s.special), (1, 1, false));
+        assert_eq!(open("f(x %(% y)"), "");
+        assert_eq!(open("f(x %(% y"), "(");
+        assert_eq!(scan("f(x %\"% y, z)").brackets, vec![]);
+        assert_eq!(scan("f(x %#% y, z)").brackets, vec![]);
+        assert_eq!(scan("f(x %\\% y, z)").brackets, vec![]);
+        assert_eq!(scan("f(x %% y, z").brackets[0].commas, 1);
+
+        // Incomplete forms leave `special` open and ignore punctuation inside them.
+        let s = scan("f(x %,");
+        assert_eq!((s.brackets.len(), s.brackets[0].commas, s.special), (1, 0, true));
+        let s = scan("f(x %(");
+        assert_eq!((open("f(x %("), s.special), ("(".to_string(), true));
+        // A newline ends an unterminated special operator (matching R's lexer).
+        let s = scan("f(x %a\n, y");
+        assert_eq!((s.brackets[0].commas, s.special), (1, false));
+
+        // Percent signs inside quotes and comments do not start special operators.
+        assert_eq!(open("f(\"%\", (x)"), "(");
+        assert!(!scan("f(\"%\"").special);
+        assert_eq!(open("f(x) # %\ng("), "(");
+    }
+
+    #[test]
+    fn arg_spans_split_top_level_call_arguments() {
+        let text = "f(a = 1, x %,% y, g(b = 2, c = 3), z) + h(d = 4)";
+        let args: Vec<&str> = arg_spans(text, 1).into_iter().map(|(s, e)| &text[s..e]).collect();
+        assert_eq!(args, vec!["a = 1", " x %,% y", " g(b = 2, c = 3)", " z"]);
     }
 }

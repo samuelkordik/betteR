@@ -82,11 +82,7 @@ pub fn code_context(text: &str, pos: usize) -> CodeContext {
             let named = function.chars().next().is_some_and(|c| c.is_alphabetic() || c == '.');
             (named && !keyword).then(|| {
                 let arg = &text[arg_start..pos];
-                let arg_name = arg
-                    .split_once('=')
-                    .filter(|(_, rest)| !rest.starts_with('='))
-                    .map(|(name, _)| name.trim().to_string())
-                    .filter(|name| !name.is_empty() && name.chars().all(is_ident));
+                let arg_name = parse_arg_name(arg).map(str::to_string);
                 Call { open, arg_index, arg_name }
             })
         },
@@ -96,7 +92,8 @@ pub fn code_context(text: &str, pos: usize) -> CodeContext {
     CodeContext { in_string_or_comment, string_close, call }
 }
 
-/// `text` with whatever it leaves open (a string, brackets) closed at the end.
+/// `text` with whatever it leaves open (a string, special operator, brackets)
+/// closed at the end.
 pub fn close_brackets(text: &str) -> String {
     let scan = rscan::scan(text);
     let mut out = text.to_string();
@@ -106,8 +103,62 @@ pub fn close_brackets(text: &str) -> String {
     if let Some(quote) = &scan.quote {
         out.push_str(&quote.close());
     }
+    if scan.special {
+        out.push('%');
+    }
     out.extend(scan.brackets.iter().rev().map(Bracket::close));
     out
+}
+
+/// The name bound by a call argument (`na.rm = TRUE`, `` `a` = 1 ``), if any.
+fn parse_arg_name(arg: &str) -> Option<&str> {
+    let arg = trim_ws_and_comments(arg);
+    let (name, rest) = arg.split_once('=')?;
+    if rest.starts_with('=') {
+        return None;
+    }
+    let name = name.trim();
+    if (!name.is_empty() && name.chars().all(is_ident))
+        || is_single_quoted(name, '`')
+        || is_single_quoted(name, '"')
+        || is_single_quoted(name, '\'')
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn trim_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix('#') {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+fn is_single_quoted(s: &str, q: char) -> bool {
+    let Some(inner) = s.strip_prefix(q).and_then(|s| s.strip_suffix(q)) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == q {
+            return false;
+        }
+    }
+    true
 }
 
 /// Emacs editing, plus: completion opens by itself as you type a name, or
@@ -808,13 +859,19 @@ impl StatusLine for SignatureLine {
         let Some(call) = code_context(line, pos).call else {
             return String::new();
         };
-        // Ark's answer only changes with the call, the argument the cursor is
-        // in, or code that ran since (it may have redefined the function).
+        // Ark's answer depends on the call, the cursor's argument, the named
+        // argument bindings in the call (which shift positional matching), and
+        // code that ran since (it may have redefined the function).
+        let arg_bindings: Vec<Option<&str>> = rscan::arg_spans(line, call.open)
+            .into_iter()
+            .map(|(start, end)| parse_arg_name(&line[start..end]))
+            .collect();
         let key = format!(
-            "{}\u{0}{}\u{0}{:?}\u{0}{}",
+            "{}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}",
             &line[..=call.open],
             call.arg_index,
             call.arg_name,
+            arg_bindings,
             self.generation.current()
         );
         if self.cache.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -1023,6 +1080,80 @@ mod tests {
         assert_eq!(close_brackets("mean(x)"), "mean(x)");
         // In a raw string `\` escapes nothing and `"` alone doesn't end it.
         assert_eq!(close_brackets("f(r\"(a\\\""), "f(r\"(a\\\")\")");
+        // Special infix operators: complete and incomplete.
+        assert_eq!(close_brackets("f(x %(% y"), "f(x %(% y)");
+        assert_eq!(close_brackets("f(x %(% y)"), "f(x %(% y)");
+        assert_eq!(close_brackets("f(x %("), "f(x %(%)");
+        assert_eq!(close_brackets("f(x %,"), "f(x %,%)");
+    }
+
+    #[test]
+    fn special_infix_operators_do_not_corrupt_call_context() {
+        let text = "f(x %,% y, z";
+        let call = code_context(text, text.len()).call.unwrap();
+        assert_eq!((call.open, call.arg_index, call.arg_name), (1, 1, None));
+
+        let text = "f(x %(% y";
+        let call = code_context(text, text.len()).call.unwrap();
+        assert_eq!((call.open, call.arg_index, call.arg_name), (1, 0, None));
+        assert_eq!(code_context("f(x %(% y)", 10).call, None);
+
+        let text = "f(x %,";
+        let call = code_context(text, text.len()).call.unwrap();
+        assert_eq!((call.open, call.arg_index, call.arg_name), (1, 0, None));
+
+        let text = "f(x %(";
+        let call = code_context(text, text.len()).call.unwrap();
+        assert_eq!((call.open, call.arg_index, call.arg_name), (1, 0, None));
+    }
+
+    #[test]
+    fn signature_cache_recomputes_when_earlier_argument_names_change() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        // Simulates Ark's activeParameter selection for `f(a, b, c)` based on
+        // the named arguments already present in the call.
+        let ide = crate::ide::tests::fake_ide(move |msg| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let text = msg["text"].as_str().unwrap_or_default();
+            let formals = ["a", "b", "c"];
+            let named: Vec<&str> = rscan::arg_spans(text, 1)
+                .into_iter()
+                .filter_map(|(s, e)| parse_arg_name(&text[s..e]))
+                .collect();
+            let active = formals.iter().position(|f| !named.contains(f)).unwrap_or(formals.len());
+            json!({
+                "type": "signature_reply",
+                "id": msg["id"],
+                "help": {
+                    "signatures": [{
+                        "label": "f(a, b, c)",
+                        "parameters": [{"label": "a"}, {"label": "b"}, {"label": "c"}],
+                        "activeParameter": active,
+                    }],
+                },
+            })
+        });
+        let mut sig = SignatureLine::new(CompletionBackend::Ide(ide), Generation::default());
+
+        let bold_a = Style::new().bold().paint("a").to_string();
+        let bold_b = Style::new().bold().paint("b").to_string();
+
+        // First buffer: `a` is bound, so the second slot targets `b`.
+        let first = sig.status("f(a=1, ", 7, 80, true);
+        assert!(first.contains(&bold_b), "expected b active, got {first:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // Typing within the same argument value reuses the cached signature.
+        let same = sig.status("f(a=1, x", 8, 80, true);
+        assert!(same.contains(&bold_b), "expected b active, got {same:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // Whole-buffer replacement changing `a=1` to `b=1` must miss the cache
+        // and update the active parameter to `a`.
+        let replaced = sig.status("f(b=1, ", 7, 80, true);
+        assert!(replaced.contains(&bold_a), "expected a active, got {replaced:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[test]
