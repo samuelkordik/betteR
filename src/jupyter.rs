@@ -408,9 +408,15 @@ impl KernelClient {
         Ok(comm_id)
     }
 
+    pub fn close_comm(&self, comm_id: &str) -> Result<String> {
+        self.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }))
+    }
+
     /// Opens a server comm (`lsp`, `ark_dap`) and returns its comm id and the
     /// TCP port ark reports in `server_started`. Other IOPub traffic goes to
     /// `on_other`. `abort` is polled between messages and fails with its error.
+    /// Any failure after `comm_open` (unless ark already closed the comm)
+    /// sends `comm_close` before returning.
     pub fn start_server_comm(
         &self,
         target: &str,
@@ -419,31 +425,75 @@ impl KernelClient {
         mut on_other: impl FnMut(&Message),
     ) -> Result<(String, u16)> {
         let comm_id = self.open_comm(target, json!({ "ip_address": "127.0.0.1" }))?;
+        let mut guard = CommGuard::new(self, comm_id);
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(err) = abort() {
                 return Err(err);
             }
-            let Some((_, msg)) = self.poll(&[Channel::Iopub], Duration::from_millis(100))? else {
+            let wait = Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
+            let Some((_, msg)) = self.poll(&[Channel::Iopub], wait)? else {
                 continue;
             };
             let data = &msg.content["data"];
-            let ours = msg.content["comm_id"] == comm_id.as_str();
+            let ours = msg.content["comm_id"] == guard.id();
             match msg.msg_type() {
                 "comm_msg" if ours => {
                     if data["method"] == "server_started"
                         && let Some(port) = data["params"]["port"].as_u64()
                     {
                         let port = u16::try_from(port).with_context(|| format!("ark reported port {port} for its {target} server"))?;
-                        return Ok((comm_id, port));
+                        return Ok((guard.into_id(), port));
                     }
                 },
                 // Ark closes the comm when its server failed to start.
-                "comm_close" if ours => bail!("ark could not start its {target} server"),
+                "comm_close" if ours => {
+                    guard.disarm();
+                    bail!("ark could not start its {target} server");
+                },
                 _ => on_other(&msg),
             }
         }
         bail!("ark did not start its {target} server")
+    }
+}
+
+/// Closes a comm on drop unless ownership is taken with [`Self::into_id`] or
+/// disarmed with [`Self::disarm`].
+pub struct CommGuard<'a> {
+    client: &'a KernelClient,
+    comm_id: Option<String>,
+}
+
+impl<'a> CommGuard<'a> {
+    pub fn new(client: &'a KernelClient, comm_id: String) -> Self {
+        Self { client, comm_id: Some(comm_id) }
+    }
+
+    pub fn id(&self) -> &str {
+        self.comm_id.as_deref().unwrap_or_default()
+    }
+
+    pub fn into_id(mut self) -> String {
+        self.comm_id.take().expect("comm guard already consumed")
+    }
+
+    pub fn disarm(&mut self) {
+        self.comm_id = None;
+    }
+}
+
+impl std::fmt::Debug for CommGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommGuard").field("comm_id", &self.comm_id).finish()
+    }
+}
+
+impl Drop for CommGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(comm_id) = self.comm_id.take() {
+            let _ = self.client.close_comm(&comm_id);
+        }
     }
 }
 
@@ -484,7 +534,7 @@ fn spawn_heartbeat(ctx: zmq::Context, endpoint: String, alive: Arc<AtomicBool>) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const KEY: &[u8] = b"secret";
@@ -622,7 +672,7 @@ mod tests {
 
     /// A kernel's shell (ROUTER) and IOPub (PUB) sockets, bound on loopback,
     /// and connection info for them. Nothing listens on the other ports.
-    fn fake_sockets() -> (zmq::Context, zmq::Socket, zmq::Socket, ConnectionInfo) {
+    pub(crate) fn fake_sockets() -> (zmq::Context, zmq::Socket, zmq::Socket, ConnectionInfo) {
         let ctx = zmq::Context::new();
         let shell = ctx.socket(zmq::ROUTER).unwrap();
         let iopub = ctx.socket(zmq::PUB).unwrap();
@@ -647,7 +697,7 @@ mod tests {
     }
 
     /// Unsigned frames of a message whose header has `msg_type`.
-    fn message(msg_type: &str, content: Value) -> Vec<Vec<u8>> {
+    pub(crate) fn message(msg_type: &str, content: Value) -> Vec<Vec<u8>> {
         let header = json!({ "msg_id": uuid::Uuid::new_v4().to_string(), "msg_type": msg_type });
         let [header, content] = [header, content].map(|v| serde_json::to_vec(&v).unwrap());
         vec![DELIMITER.to_vec(), vec![], header, b"{}".to_vec(), b"{}".to_vec(), content]
@@ -729,6 +779,72 @@ mod tests {
             assert!(format!("{err:#}").contains(expected), "{err:#}");
             assert!(start.elapsed() < Duration::from_secs(10), "waited {:?}", start.elapsed());
         }
+    }
+
+    pub(crate) fn recv_shell(shell: &zmq::Socket, timeout_ms: i64) -> Option<(String, Value)> {
+        let mut items = [shell.as_poll_item(zmq::POLLIN)];
+        if zmq::poll(&mut items, timeout_ms).ok()? == 0 {
+            return None;
+        }
+        let frames = shell.recv_multipart(0).ok()?;
+        let delim = frames.iter().position(|f| f == DELIMITER)?;
+        let header: Value = serde_json::from_slice(&frames[delim + 2]).ok()?;
+        let content: Value = serde_json::from_slice(&frames[delim + 5]).ok()?;
+        Some((header["msg_type"].as_str()?.to_string(), content))
+    }
+
+    #[test]
+    fn start_server_comm_closes_comm_on_delayed_announcement() {
+        let (ctx, shell, iopub, info) = fake_sockets();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ctx = ctx;
+            let (open_type, open_content) = recv_shell(&shell, 5000).expect("comm_open");
+            assert_eq!(open_type, "comm_open");
+            let comm_id = open_content["comm_id"].as_str().unwrap().to_string();
+            // Announce after the client's timeout has already expired.
+            std::thread::sleep(Duration::from_millis(150));
+            let late = message(
+                "comm_msg",
+                json!({ "comm_id": comm_id, "data": { "method": "server_started", "params": { "port": 12345 } } }),
+            );
+            let _ = iopub.send_multipart(late, 0);
+            let close = recv_shell(&shell, 5000);
+            let _ = tx.send((comm_id, close));
+        });
+
+        let client = KernelClient::connect(&info).unwrap();
+        let err = client
+            .start_server_comm(comm_target::LSP, Duration::from_millis(50), || None, |_| {})
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("did not start its lsp server"), "{err:#}");
+
+        let (opened_id, close) = rx.recv_timeout(Duration::from_secs(5)).expect("kernel finished");
+        let (close_type, close_content) = close.expect("comm_close after timeout");
+        assert_eq!(close_type, "comm_close");
+        assert_eq!(close_content["comm_id"].as_str(), Some(opened_id.as_str()));
+    }
+
+    #[test]
+    fn start_server_comm_closes_comm_on_abort() {
+        let (ctx, shell, _iopub, info) = fake_sockets();
+        let client = KernelClient::connect(&info).unwrap();
+        let err = client
+            .start_server_comm(
+                comm_target::LSP,
+                Duration::from_secs(5),
+                || Some(anyhow::anyhow!("cancelled")),
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+
+        let (open_type, open_content) = recv_shell(&shell, 5000).expect("comm_open");
+        assert_eq!(open_type, "comm_open");
+        let (close_type, close_content) = recv_shell(&shell, 5000).expect("comm_close after abort");
+        assert_eq!(close_type, "comm_close");
+        assert_eq!(close_content["comm_id"], open_content["comm_id"]);
+        drop(ctx);
     }
 
     fn free_port() -> u16 {

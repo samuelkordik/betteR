@@ -44,12 +44,12 @@
 //! An older console ignores the field, so the IDE can't count on it.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -62,17 +62,212 @@ pub const PROTOCOL: u32 = 1;
 /// whose name happens to start with `plot_` or `comm_` doesn't land here by accident.
 const RELAY_REQUESTS: &[&str] = &["plot_render", "plot_settings", "plot_close", "help_topic", "comm_rpc", "comm_close"];
 
+pub(crate) const DEFAULT_QUEUE_ITEMS: usize = 256;
+pub(crate) const DEFAULT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_POLL: Duration = Duration::from_millis(50);
+const CONNECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const IDE_SEND_TIMEOUT: Duration = Duration::from_millis(100);
+
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteError {
+    Closed,
+    TimedOut,
+}
+
+struct QueuedWrite {
+    bytes: Vec<u8>,
+    deadline: Option<Instant>,
+}
+
+struct QueueState {
+    items: VecDeque<QueuedWrite>,
+    bytes: usize,
+    closed: bool,
+}
+
+/// Asynchronous bounded TCP writer shared by the IDE and LSP channels.
+/// Callers enqueue with a deadline instead of blocking on a socket mutex, and
+/// any socket write failure closes the channel and runs `on_close` once so
+/// pending requests fail immediately.
+pub(crate) struct BoundedWriter {
+    state: Mutex<QueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    closed: AtomicBool,
+    max_items: usize,
+    max_bytes: usize,
+    shutdown_handle: TcpStream,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl BoundedWriter {
+    pub(crate) fn spawn(
+        name: &str,
+        mut stream: TcpStream,
+        max_items: usize,
+        max_bytes: usize,
+        stall_timeout: Duration,
+        on_close: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<Self>> {
+        let shutdown_handle = stream.try_clone()?;
+        stream.set_write_timeout(Some(WRITE_POLL))?;
+        let writer = Arc::new(Self {
+            state: Mutex::new(QueueState {
+                items: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            closed: AtomicBool::new(false),
+            max_items: max_items.max(1),
+            max_bytes: max_bytes.max(1),
+            shutdown_handle,
+            on_close,
+        });
+        let worker = writer.clone();
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            loop {
+                let msg = {
+                    let mut state = worker.state.lock().unwrap();
+                    loop {
+                        if state.closed {
+                            return;
+                        }
+                        if let Some(msg) = state.items.pop_front() {
+                            state.bytes = state.bytes.saturating_sub(msg.bytes.len());
+                            worker.not_full.notify_all();
+                            break msg;
+                        }
+                        state = worker.not_empty.wait(state).unwrap();
+                    }
+                };
+                if msg.deadline.is_some_and(|d| Instant::now() >= d) {
+                    continue;
+                }
+                if write_message(&mut stream, &msg, &worker.closed, stall_timeout).is_err() {
+                    worker.close();
+                    return;
+                }
+            }
+        })?;
+        Ok(writer)
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        bytes: Vec<u8>,
+        enqueue_deadline: Instant,
+        send_deadline: Option<Instant>,
+    ) -> Result<(), WriteError> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.closed {
+                return Err(WriteError::Closed);
+            }
+            // Always admit one message into an empty queue so a single large
+            // payload (e.g. a pre-rendered plot) isn't rejected for exceeding
+            // `max_bytes`.
+            let fits = state.items.is_empty()
+                || (state.items.len() < self.max_items && state.bytes + bytes.len() <= self.max_bytes);
+            if fits {
+                state.bytes += bytes.len();
+                state.items.push_back(QueuedWrite {
+                    bytes,
+                    deadline: send_deadline,
+                });
+                self.not_empty.notify_one();
+                return Ok(());
+            }
+            let remaining = enqueue_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(WriteError::TimedOut);
+            }
+            let (next, _) = self.not_full.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            state.items.clear();
+            state.bytes = 0;
+            self.not_full.notify_all();
+            self.not_empty.notify_all();
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_handle.shutdown(Shutdown::Both);
+        (self.on_close)();
+    }
+}
+
+fn write_message(
+    stream: &mut TcpStream,
+    msg: &QueuedWrite,
+    closed: &AtomicBool,
+    stall_timeout: Duration,
+) -> io::Result<()> {
+    let mut written = 0;
+    let mut stall_deadline = Instant::now() + stall_timeout;
+    while written < msg.bytes.len() {
+        if closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"));
+        }
+        match stream.write(&msg.bytes[written..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
+            Ok(n) => {
+                written += n;
+                stall_deadline = Instant::now() + stall_timeout;
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if closed.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                let now = Instant::now();
+                if written == 0 && msg.deadline.is_some_and(|d| now >= d) {
+                    // Nothing hit the wire yet, so skipping an expired message
+                    // preserves stream framing.
+                    return Ok(());
+                }
+                if now >= stall_deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "socket write timed out"));
+                }
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+type PendingReplies = HashMap<u64, mpsc::Sender<Result<Value, String>>>;
+
 pub struct Ide {
-    writer: Mutex<TcpStream>,
-    pending: Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>,
+    writer: Arc<BoundedWriter>,
+    pending: Arc<Mutex<PendingReplies>>,
     inbox: Mutex<VecDeque<Value>>,
-    /// Plot requests are served by the background IOPub thread without
-    /// interrupting line editing, so they're kept apart from `inbox`.
-    plot_requests: Mutex<VecDeque<Value>>,
+    /// Plot/relay requests are served by the background IOPub thread without
+    /// interrupting line editing, so they're kept apart from `inbox` with the
+    /// timestamp when each message arrived from the IDE.
+    plot_requests: Mutex<VecDeque<(Instant, Value)>>,
     next_id: AtomicU64,
-    /// The IDE closed the connection: requests fail at once instead of
-    /// waiting for a reply that can't come.
+    /// The IDE closed the connection (or a write failed): requests fail at
+    /// once instead of waiting for a reply that can't come.
     closed: Arc<AtomicBool>,
+}
+
+impl Drop for Ide {
+    fn drop(&mut self) {
+        self.writer.close();
+    }
 }
 
 impl Ide {
@@ -80,26 +275,58 @@ impl Ide {
     /// starts reading. `wake` is raised whenever an event that needs the main
     /// loop (e.g. `execute`) arrives, so line editing can yield.
     pub fn connect(port: u16, token: &str, wake: Arc<AtomicBool>) -> Result<Arc<Self>> {
+        Self::connect_with_options(
+            port,
+            token,
+            wake,
+            Arc::new(Instant::now),
+            DEFAULT_QUEUE_ITEMS,
+            DEFAULT_QUEUE_BYTES,
+            DEFAULT_STALL_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn connect_with_options(
+        port: u16,
+        token: &str,
+        wake: Arc<AtomicBool>,
+        clock: Clock,
+        max_items: usize,
+        max_bytes: usize,
+        stall_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .with_context(|| format!("connecting to the IDE on port {port}"))?;
         // Small, latency-sensitive messages (completion requests).
         stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(CONNECT_WRITE_TIMEOUT))?;
         let hello = json!({ "type": "hello", "token": token, "protocol": PROTOCOL }).to_string() + "\n";
         stream.write_all(hello.as_bytes()).context("sending hello to the IDE")?;
         let reader = BufReader::new(stream.try_clone()?);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let on_close = {
+            let pending = pending.clone();
+            let closed = closed.clone();
+            Arc::new(move || {
+                closed.store(true, Ordering::SeqCst);
+                pending.lock().unwrap().clear();
+            })
+        };
+        let writer = BoundedWriter::spawn("ide-writer", stream, max_items, max_bytes, stall_timeout, on_close)?;
         let ide = Arc::new(Self {
-            writer: Mutex::new(stream),
-            pending: Mutex::new(HashMap::new()),
+            writer: writer.clone(),
+            pending,
             inbox: Mutex::new(VecDeque::new()),
             plot_requests: Mutex::new(VecDeque::new()),
             next_id: AtomicU64::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
+            closed,
         });
         let weak = Arc::downgrade(&ide);
-        let closed = ide.closed.clone();
-        std::thread::spawn(move || {
+        std::thread::Builder::new().name("ide-reader".into()).spawn(move || {
             for line in reader.lines() {
                 let Ok(line) = line else { break };
+                let received_at = clock();
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
                 let Some(ide) = weak.upgrade() else { break };
                 let reply = match msg["type"].as_str() {
@@ -117,18 +344,15 @@ impl Ide {
                         });
                     }
                 } else if msg["type"].as_str().is_some_and(|t| RELAY_REQUESTS.contains(&t)) {
-                    ide.plot_requests.lock().unwrap().push_back(msg);
+                    ide.plot_requests.lock().unwrap().push_back((received_at, msg));
                 } else {
                     ide.inbox.lock().unwrap().push_back(msg);
                     wake.store(true, Ordering::SeqCst);
                 }
             }
-            closed.store(true, Ordering::SeqCst);
-            // Pending requests fail now rather than at their timeout.
-            if let Some(ide) = weak.upgrade() {
-                ide.pending.lock().unwrap().clear();
-            }
-        });
+            // Pending requests and queued writers fail now rather than at their timeout.
+            writer.close();
+        })?;
         Ok(ide)
     }
 
@@ -140,14 +364,14 @@ impl Ide {
     pub fn send(&self, msg: Value) {
         let mut line = msg.to_string();
         line.push('\n');
-        let _ = self.writer.lock().unwrap().write_all(line.as_bytes());
+        let _ = self.writer.enqueue(line.into_bytes(), Instant::now() + IDE_SEND_TIMEOUT, None);
     }
 
     pub fn take_events(&self) -> Vec<Value> {
         self.inbox.lock().unwrap().drain(..).collect()
     }
 
-    pub fn take_plot_requests(&self) -> Vec<Value> {
+    pub(crate) fn take_timed_plot_requests(&self) -> Vec<(Instant, Value)> {
         self.plot_requests.lock().unwrap().drain(..).collect()
     }
 
@@ -160,19 +384,28 @@ impl Ide {
 
     /// Sends `message` with a fresh `id` and waits for the IDE's reply to it.
     pub fn request_value(&self, mut message: Value, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        // Registered before `closed` is checked: the reader thread sets
-        // `closed` before it drops the pending senders, so either this sees
-        // it, or the sender is dropped and the wait below ends at once.
+        // Registered before `closed` / `enqueue`: `writer.close()` marks the
+        // queue closed before clearing `pending`, so either `enqueue` fails
+        // with `Closed` or the sender is dropped and `rx` wakes at once.
         self.pending.lock().unwrap().insert(id, tx);
         if self.is_closed() {
             self.pending.lock().unwrap().remove(&id);
             bail!("the IDE closed the connection");
         }
         message["id"] = json!(id);
-        self.send(message);
-        let reply = rx.recv_timeout(timeout);
+        let mut line = message.to_string();
+        line.push('\n');
+        if let Err(err) = self.writer.enqueue(line.into_bytes(), deadline, Some(deadline)) {
+            self.pending.lock().unwrap().remove(&id);
+            match err {
+                WriteError::Closed => bail!("the IDE closed the connection"),
+                WriteError::TimedOut => bail!("the IDE didn't answer within {timeout:?}"),
+            }
+        }
+        let reply = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         self.pending.lock().unwrap().remove(&id);
         match reply {
             Ok(Ok(value)) => Ok(value),
@@ -180,6 +413,11 @@ impl Ide {
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("the IDE didn't answer within {timeout:?}"),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the IDE closed the connection"),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        self.writer.close();
     }
 }
 
@@ -254,7 +492,7 @@ pub(crate) mod tests {
         }
         let (mut relayed, mut events) = (Vec::new(), Vec::new());
         for _ in 0..500 {
-            relayed.extend(ide.take_plot_requests());
+            relayed.extend(ide.take_timed_plot_requests().into_iter().map(|(_, msg)| msg));
             events.extend(ide.take_events());
             if relayed.len() + events.len() == sent.len() {
                 break;
@@ -264,5 +502,108 @@ pub(crate) mod tests {
         let types = |msgs: &[Value]| msgs.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(types(&relayed), RELAY_REQUESTS);
         assert_eq!(types(&events), ["execute", "plot_future", "comm_future"]);
+    }
+
+    #[test]
+    fn paused_consumer_times_out_and_closing_channel_releases_waiters() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = peer_tx.send(stream);
+        });
+        let ide = Ide::connect_with_options(
+            port,
+            "token",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Instant::now),
+            2,
+            4096,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let peer = peer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let big = (json!({ "type": "fill", "pad": "x".repeat(64 * 1024) }).to_string() + "\n").into_bytes();
+        let mut filled = false;
+        for _ in 0..512 {
+            if ide
+                .writer
+                .enqueue(big.clone(), Instant::now() + Duration::from_millis(20), None)
+                == Err(WriteError::TimedOut)
+            {
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "expected bounded writer queue to fill against a paused consumer");
+
+        // A request with a short timeout must fail within its budget even when writes block.
+        let start = Instant::now();
+        let err = ide.request("complete", "x", 1, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.to_string(), "the IDE didn't answer within 100ms");
+        assert!(start.elapsed() < Duration::from_secs(2), "blocked for {:?}", start.elapsed());
+
+        // Closing the channel must immediately release a waiter blocked on the full queue.
+        let waiter_ide = ide.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let err = waiter_ide.request("complete", "x", 1, Duration::from_secs(30)).unwrap_err();
+            (err, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        ide.close();
+        let (err, elapsed) = waiter.join().unwrap();
+        assert_eq!(err.to_string(), "the IDE closed the connection");
+        assert!(elapsed < Duration::from_secs(2), "waiter blocked for {elapsed:?}");
+        assert!(ide.is_closed());
+        drop(peer);
+    }
+
+    #[test]
+    fn write_failure_fails_pending_calls() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (peer_tx, peer_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = peer_tx.send(stream);
+        });
+        let ide = Ide::connect_with_options(
+            port,
+            "token",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Instant::now),
+            512,
+            64 * 1024 * 1024,
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        let peer = peer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let waiter_ide = ide.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let err = waiter_ide.request("complete", "x", 1, Duration::from_secs(30)).unwrap_err();
+            (err, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+
+        let big = (json!({ "type": "fill", "pad": "x".repeat(256 * 1024) }).to_string() + "\n").into_bytes();
+        for _ in 0..256 {
+            if ide
+                .writer
+                .enqueue(big.clone(), Instant::now() + Duration::from_secs(2), None)
+                == Err(WriteError::Closed)
+            {
+                break;
+            }
+        }
+        let (err, elapsed) = waiter.join().unwrap();
+        assert_eq!(err.to_string(), "the IDE closed the connection");
+        assert!(elapsed < Duration::from_secs(5), "pending call waited {elapsed:?}");
+        assert!(ide.is_closed());
+        drop(peer);
     }
 }

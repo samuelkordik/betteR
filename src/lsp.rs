@@ -3,23 +3,25 @@
 //! console and the editor share one completion engine and one live session.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use reedline::{Span, Suggestion};
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
-use crate::ide::Ide;
+use crate::ide::{BoundedWriter, Ide, WriteError, DEFAULT_QUEUE_BYTES, DEFAULT_QUEUE_ITEMS, DEFAULT_STALL_TIMEOUT};
 use crate::rscan::word_start;
 
 const DOC_URI: &str = "untitled:better-console";
 /// How long ark may take to answer `initialize`.
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default bound for standalone notifications and server-request acks.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The requests waiting for a response, by id; `None` once the connection is
 /// gone.
@@ -27,11 +29,11 @@ type Pending = Arc<Mutex<Option<HashMap<i64, mpsc::Sender<Value>>>>>;
 
 /// A connection to ark's LSP. A reader thread owns the socket's read side,
 /// with no timeout, so a message that arrives slowly is never cut short and
-/// the framing can't slip. It hands each response to the request waiting for
-/// its id and drops the ones nobody waits for any more (their request timed
-/// out). Each request waits only as long as its caller allows.
+/// the framing can't slip. A bounded writer thread owns the write side so
+/// requests enforce their deadline across both queueing and waiting for a
+/// reply, and write failures fail all pending calls at once.
 pub struct LspClient {
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<BoundedWriter>,
     pending: Pending,
     next_id: i64,
     version: i32,
@@ -64,25 +66,65 @@ impl LspClient {
         Ok(client)
     }
 
-    /// The client for `stream`, with its reader thread running.
+    /// The client for `stream`, with its reader and writer threads running.
     fn start(stream: TcpStream) -> Result<Self> {
+        Self::start_with_options(stream, DEFAULT_QUEUE_ITEMS, DEFAULT_QUEUE_BYTES, DEFAULT_STALL_TIMEOUT)
+    }
+
+    fn start_with_options(
+        stream: TcpStream,
+        max_items: usize,
+        max_bytes: usize,
+        stall_timeout: Duration,
+    ) -> Result<Self> {
         let reader = BufReader::new(stream.try_clone()?);
-        let writer = Arc::new(Mutex::new(stream));
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let on_close = {
+            let pending = pending.clone();
+            Arc::new(move || {
+                pending.lock().unwrap().take();
+            })
+        };
+        let writer = BoundedWriter::spawn("lsp-writer", stream, max_items, max_bytes, stall_timeout, on_close)?;
         std::thread::Builder::new().name("lsp-reader".into()).spawn({
             let (pending, writer) = (pending.clone(), writer.clone());
-            move || read_loop(reader, &pending, &writer)
+            move || {
+                read_loop(reader, &pending, |payload| {
+                    enqueue_payload(&writer, payload, Instant::now() + NOTIFY_TIMEOUT, None, "server ack")
+                });
+                writer.close();
+            }
         })?;
         Ok(Self { writer, pending, next_id: 1, version: 0 })
     }
 
     pub fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        send(&self.writer, &json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+        self.notify_until(method, params, Instant::now() + NOTIFY_TIMEOUT, None)
+    }
+
+    fn notify_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        enqueue_deadline: Instant,
+        send_deadline: Option<Instant>,
+    ) -> Result<()> {
+        enqueue_payload(
+            &self.writer,
+            &json!({ "jsonrpc": "2.0", "method": method, "params": params }),
+            enqueue_deadline,
+            send_deadline,
+            method,
+        )
     }
 
     /// Sends a request and waits up to `timeout` for its response. A response
     /// that comes later is dropped by the reader thread.
     pub fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.request_until(method, params, Instant::now() + timeout)
+    }
+
+    fn request_until(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = mpsc::channel();
@@ -90,13 +132,14 @@ impl LspClient {
             Some(pending) => pending.insert(id, tx),
             None => bail!("LSP connection closed"),
         };
-        let reply = send(&self.writer, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-            .and_then(|()| {
-                rx.recv_timeout(timeout).map_err(|err| match err {
-                    RecvTimeoutError::Timeout => anyhow!("LSP {method} timed out"),
-                    RecvTimeoutError::Disconnected => anyhow!("LSP connection closed"),
-                })
-            });
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let reply = enqueue_payload(&self.writer, &payload, deadline, Some(deadline), method).and_then(|()| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remaining).map_err(|err| match err {
+                RecvTimeoutError::Timeout => anyhow!("LSP {method} timed out"),
+                RecvTimeoutError::Disconnected => anyhow!("LSP connection closed"),
+            })
+        });
         if let Some(pending) = self.pending.lock().unwrap().as_mut() {
             pending.remove(&id);
         }
@@ -108,14 +151,16 @@ impl LspClient {
     }
 
     /// Mirrors the input buffer into the console document.
-    fn sync(&mut self, text: &str) -> Result<()> {
+    fn sync_until(&mut self, text: &str, deadline: Instant) -> Result<()> {
         self.version += 1;
-        self.notify(
+        self.notify_until(
             "textDocument/didChange",
             json!({
                 "textDocument": { "uri": DOC_URI, "version": self.version },
                 "contentChanges": [{ "text": text }],
             }),
+            deadline,
+            Some(deadline),
         )
     }
 
@@ -126,9 +171,10 @@ impl LspClient {
 
     /// The LSP completion result for `text` with the cursor at byte `pos`.
     pub fn completions(&mut self, text: &str, pos: usize, timeout: Duration) -> Result<Value> {
-        self.sync(text)?;
+        let deadline = Instant::now() + timeout;
+        self.sync_until(text, deadline)?;
         let params = self.position(text, pos);
-        self.request("textDocument/completion", params, timeout)
+        self.request_until("textDocument/completion", params, deadline)
     }
 
     /// The completion item with its documentation filled in (`completionItem/resolve`).
@@ -138,29 +184,39 @@ impl LspClient {
 
     /// The LSP signature help for the call around byte `pos`, or null.
     pub fn signature_help(&mut self, text: &str, pos: usize, timeout: Duration) -> Result<Value> {
-        self.sync(text)?;
+        let deadline = Instant::now() + timeout;
+        self.sync_until(text, deadline)?;
         let params = self.position(text, pos);
-        self.request("textDocument/signatureHelp", params, timeout)
+        self.request_until("textDocument/signatureHelp", params, deadline)
     }
 }
 
 impl Drop for LspClient {
-    /// Ends the reader thread.
+    /// Ends the reader and writer threads.
     fn drop(&mut self) {
-        if let Ok(stream) = self.writer.lock() {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+        self.writer.close();
     }
 }
 
-/// Writes one message, whole, so the reader thread's replies can't interleave.
-fn send(writer: &Mutex<impl Write>, payload: &Value) -> Result<()> {
+fn encode_frame(payload: &Value) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(payload)?;
     let mut message = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
     message.extend(body);
-    let mut writer = writer.lock().map_err(|_| anyhow!("LSP client unavailable"))?;
-    writer.write_all(&message)?;
-    Ok(writer.flush()?)
+    Ok(message)
+}
+
+fn enqueue_payload(
+    writer: &BoundedWriter,
+    payload: &Value,
+    enqueue_deadline: Instant,
+    send_deadline: Option<Instant>,
+    method: &str,
+) -> Result<()> {
+    let message = encode_frame(payload)?;
+    writer.enqueue(message, enqueue_deadline, send_deadline).map_err(|err| match err {
+        WriteError::Closed => anyhow!("LSP connection closed"),
+        WriteError::TimedOut => anyhow!("LSP {method} timed out"),
+    })
 }
 
 /// The body of the next message, or `None` at the end of the stream.
@@ -191,27 +247,27 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
 
 /// The reader thread: routes every message until the connection ends, then
 /// fails the requests still waiting, and any made later, at once.
-fn read_loop(mut reader: impl BufRead, pending: &Pending, writer: &Mutex<impl Write>) {
+fn read_loop(mut reader: impl BufRead, pending: &Pending, mut reply: impl FnMut(&Value) -> Result<()>) {
     while let Ok(Some(body)) = read_frame(&mut reader) {
         // The length was right, so the next message still starts in the right place.
         let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
             continue;
         };
-        if route(msg, pending, writer).is_err() {
+        if route(msg, pending, &mut reply).is_err() {
             break;
         }
     }
     pending.lock().unwrap().take();
 }
 
-fn route(msg: Value, pending: &Pending, writer: &Mutex<impl Write>) -> Result<()> {
+fn route(msg: Value, pending: &Pending, reply: &mut impl FnMut(&Value) -> Result<()>) -> Result<()> {
     let Some(id) = msg.get("id") else {
         // A notification.
         return Ok(());
     };
     if msg.get("method").is_some() {
         // Server-to-client request (e.g. registerCapability): ack and move on.
-        return send(writer, &json!({ "jsonrpc": "2.0", "id": id, "result": null }));
+        return reply(&json!({ "jsonrpc": "2.0", "id": id, "result": null }));
     }
     // A response; one to a request that timed out finds no one waiting.
     let waiting = id.as_i64().and_then(|id| pending.lock().unwrap().as_mut()?.remove(&id));
@@ -394,6 +450,7 @@ impl CompletionBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::time::Instant;
 
     /// [`ranked_suggestions`] without the items they came from.
@@ -535,11 +592,13 @@ mod tests {
             frame(json!({"jsonrpc": "2.0", "id": 2, "result": "fresh"})),
         ]
         .concat();
-        let writer = Mutex::new(Vec::new());
-        read_loop(chunks(&[&stream]), &pending, &writer);
+        let mut written = Vec::new();
+        read_loop(chunks(&[&stream]), &pending, |payload| {
+            written.extend(encode_frame(payload)?);
+            Ok(())
+        });
         assert_eq!(rx.try_recv().unwrap()["result"], "fresh");
         assert!(rx.try_recv().is_err());
-        let written = writer.into_inner().unwrap();
         assert_eq!(parsed(read_frame(&mut written.as_slice()).unwrap()), json!({"jsonrpc": "2.0", "id": "r", "result": null}));
         // The stream ended: nothing waits any more, and nothing can.
         assert!(pending.lock().unwrap().is_none());
@@ -576,5 +635,79 @@ mod tests {
         let start = Instant::now();
         assert!(client.request("gone", json!({}), Duration::from_secs(5)).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn paused_consumer_times_out_and_closing_channel_releases_waiters() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let mut client = LspClient::start_with_options(stream, 2, 4096, Duration::from_secs(30)).unwrap();
+
+        let big = encode_frame(&json!({ "jsonrpc": "2.0", "method": "fill", "params": { "pad": "x".repeat(64 * 1024) } })).unwrap();
+        let mut filled = false;
+        for _ in 0..512 {
+            if client
+                .writer
+                .enqueue(big.clone(), Instant::now() + Duration::from_millis(20), None)
+                == Err(WriteError::TimedOut)
+            {
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "expected bounded writer queue to fill against a paused consumer");
+
+        // Request and completions timeouts must include blocked write queueing.
+        let start = Instant::now();
+        let err = client.request("textDocument/completion", json!({}), Duration::from_millis(100)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2), "blocked for {:?}", start.elapsed());
+
+        let start = Instant::now();
+        let err = client.completions("x", 1, Duration::from_millis(100)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2), "blocked for {:?}", start.elapsed());
+
+        // Closing the channel must release a waiter blocked on the full queue.
+        let closer = client.writer.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let err = client.request("slow", json!({}), Duration::from_secs(30)).unwrap_err();
+            (err, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        closer.close();
+        let (err, elapsed) = waiter.join().unwrap();
+        assert!(err.to_string().contains("closed"), "{err}");
+        assert!(elapsed < Duration::from_secs(2), "waiter blocked for {elapsed:?}");
+        drop(peer);
+    }
+
+    #[test]
+    fn write_failure_fails_pending_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let mut client = LspClient::start_with_options(stream, 512, 64 * 1024 * 1024, Duration::from_millis(150)).unwrap();
+
+        let writer = client.writer.clone();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let err = client.request("textDocument/completion", json!({}), Duration::from_secs(30)).unwrap_err();
+            (err, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+
+        let big = encode_frame(&json!({ "jsonrpc": "2.0", "method": "fill", "params": { "pad": "x".repeat(256 * 1024) } })).unwrap();
+        for _ in 0..256 {
+            if writer.enqueue(big.clone(), Instant::now() + Duration::from_secs(2), None) == Err(WriteError::Closed) {
+                break;
+            }
+        }
+        let (err, elapsed) = waiter.join().unwrap();
+        assert!(err.to_string().contains("closed"), "{err}");
+        assert!(elapsed < Duration::from_secs(5), "pending request waited {elapsed:?}");
+        drop(peer);
     }
 }

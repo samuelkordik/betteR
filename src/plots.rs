@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::config::InlinePlots;
 use crate::ide::Ide;
-use crate::jupyter::{comm_target, Channel, KernelClient, Message};
+use crate::jupyter::{comm_target, KernelClient, Message};
 
 /// ark sends plot updates as unpadded base64; strict decoders (terminals,
 /// `atob`) want the padding.
@@ -69,6 +69,38 @@ enum ReplyKind {
 /// must not keep its entry for the life of the console.
 const PENDING_TTL: Duration = Duration::from_secs(300);
 
+/// An IDE relay request waiting to be sent to ark, with its receipt-derived deadline.
+struct QueuedRequest {
+    deadline: Option<Instant>,
+    message: Value,
+}
+
+impl QueuedRequest {
+    fn from_received(received_at: Instant, message: Value) -> Self {
+        let deadline = expires_after(&message).and_then(|timeout| received_at.checked_add(timeout));
+        Self { deadline, message }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|d| now >= d)
+    }
+}
+
+trait KernelDispatch {
+    fn comm_msg(&self, comm_id: &str, data: Value) -> Result<String>;
+    fn comm_close(&self, comm_id: &str) -> Result<String>;
+}
+
+impl KernelDispatch for KernelClient {
+    fn comm_msg(&self, comm_id: &str, data: Value) -> Result<String> {
+        KernelClient::comm_msg(self, comm_id, data)
+    }
+
+    fn comm_close(&self, comm_id: &str) -> Result<String> {
+        KernelClient::close_comm(self, comm_id)
+    }
+}
+
 #[derive(Default)]
 struct RelayState {
     ui_comm: Option<String>,
@@ -86,9 +118,9 @@ struct RelayState {
     pending_closes: Vec<String>,
     /// The terminal size last sent to ark as the render size.
     sent_pixels: Option<(u32, u32)>,
-    /// IDE requests not yet sent to ark, with when they were taken from the
-    /// channel (see [`CommRelay::expire_requests`]).
-    waiting: VecDeque<(Instant, Value)>,
+    /// IDE requests not yet sent to ark, with deadlines derived from when the
+    /// IDE channel received them (see [`CommRelay::expire_requests`]).
+    waiting: VecDeque<QueuedRequest>,
 }
 
 /// Routes ark's comms (plots, help, UI, variables, data explorers, RPCs) to
@@ -125,8 +157,13 @@ impl CommRelay {
         }
     }
 
+    #[cfg(test)]
     fn add_pending(&self, msg_id: String, kind: ReplyKind, id: Value) {
-        self.state().pending.insert(msg_id, (kind, id, Instant::now()));
+        self.add_pending_at(msg_id, kind, id, Instant::now());
+    }
+
+    fn add_pending_at(&self, msg_id: String, kind: ReplyKind, id: Value, sent: Instant) {
+        self.state().pending.insert(msg_id, (kind, id, sent));
     }
 
     /// Turns on sizing of new plots from the terminal's pixel size.
@@ -423,21 +460,30 @@ impl CommRelay {
     /// later: a Clear confirmed during a long model fit would wipe its result.
     /// Needs no kernel client, so the idle pump calls it while R is busy too.
     pub fn expire_requests(&self) {
+        self.expire_requests_at(Instant::now());
+    }
+
+    fn expire_requests_at(&self, now: Instant) {
         let Some(ide) = self.ide() else { return };
-        let now = Instant::now();
         let mut expired = Vec::new();
         {
             let mut state = self.state();
-            state.waiting.extend(ide.take_plot_requests().into_iter().map(|req| (now, req)));
-            state.waiting.retain(|(taken, req)| {
-                let late = expires_after(req).is_some_and(|timeout| now.duration_since(*taken) >= timeout);
+            state.waiting.extend(
+                ide.take_timed_plot_requests()
+                    .into_iter()
+                    .map(|(received_at, req)| QueuedRequest::from_received(received_at, req)),
+            );
+            state.waiting.retain(|req| {
+                let late = req.is_expired(now);
                 if late {
-                    expired.push(req.clone());
+                    expired.push(req.message.clone());
                 }
                 !late
             });
             // Replies that never came: the IDE has timed those out itself.
-            state.pending.retain(|_, (_, _, sent)| now.duration_since(*sent) < PENDING_TTL);
+            state
+                .pending
+                .retain(|_, (_, _, sent)| now.saturating_duration_since(*sent) < PENDING_TTL);
         }
         for reply in expired.iter().filter_map(expired_reply) {
             ide.send(reply);
@@ -448,9 +494,13 @@ impl CommRelay {
     pub fn relay_requests(&self, client: &KernelClient) {
         let closes = std::mem::take(&mut self.state().pending_closes);
         for comm_id in closes {
-            let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
+            let _ = client.close_comm(&comm_id);
         }
         self.sync_terminal_size(client);
+        self.relay_requests_with(client, Instant::now);
+    }
+
+    fn relay_requests_with(&self, kernel: &impl KernelDispatch, mut now: impl FnMut() -> Instant) {
         let Some(ide) = self.ide() else {
             // The IDE is gone: its data explorers can't be seen any more.
             if self.ide.is_some() {
@@ -460,9 +510,18 @@ impl CommRelay {
             }
             return;
         };
-        self.expire_requests();
-        let requests: Vec<Value> = std::mem::take(&mut self.state().waiting).into_iter().map(|(_, req)| req).collect();
-        for req in requests {
+        self.expire_requests_at(now());
+        let requests: Vec<QueuedRequest> = std::mem::take(&mut self.state().waiting).into_iter().collect();
+        for queued in requests {
+            // Re-check immediately before dispatching each request so a slow
+            // earlier send in the same batch cannot cause a late execution.
+            if queued.is_expired(now()) {
+                if let Some(reply) = expired_reply(&queued.message) {
+                    ide.send(reply);
+                }
+                continue;
+            }
+            let req = queued.message;
             let comm_id = req["comm_id"].as_str().unwrap_or_default();
             match req["type"].as_str() {
                 Some("plot_render") if !self.state().plot_comms.contains(comm_id) => {
@@ -482,9 +541,9 @@ impl CommRelay {
                             "format": req["format"],
                         },
                     });
-                    match client.comm_msg(comm_id, data) {
+                    match kernel.comm_msg(comm_id, data) {
                         Ok(msg_id) => {
-                            self.add_pending(msg_id, ReplyKind::PlotRender, req["id"].clone());
+                            self.add_pending_at(msg_id, ReplyKind::PlotRender, req["id"].clone(), now());
                         },
                         Err(err) => ide.send(json!({
                             "type": "plot_render_reply",
@@ -500,7 +559,7 @@ impl CommRelay {
                     // Bound first, so the state lock isn't held across the send.
                     let ui = self.state().ui_comm.clone();
                     if let Some(ui) = ui {
-                        let _ = client.comm_msg(
+                        let _ = kernel.comm_msg(
                             &ui,
                             json!({
                                 "method": "did_change_plots_render_settings",
@@ -526,9 +585,9 @@ impl CommRelay {
                         "params": { "topic": req["topic"] },
                     });
                     // A failed send is answered at once, so F1 doesn't wait out its timeout.
-                    match client.comm_msg(&help, data) {
+                    match kernel.comm_msg(&help, data) {
                         Ok(msg_id) => {
-                            self.add_pending(msg_id, ReplyKind::HelpTopic, req["id"].clone());
+                            self.add_pending_at(msg_id, ReplyKind::HelpTopic, req["id"].clone(), now());
                         },
                         Err(err) => ide.send(json!({
                             "type": "help_topic_reply",
@@ -559,9 +618,9 @@ impl CommRelay {
                     if !req["params"].is_null() {
                         data["params"] = req["params"].clone();
                     }
-                    match client.comm_msg(&comm, data) {
+                    match kernel.comm_msg(&comm, data) {
                         Ok(msg_id) => {
-                            self.add_pending(msg_id, ReplyKind::CommRpc, req["id"].clone());
+                            self.add_pending_at(msg_id, ReplyKind::CommRpc, req["id"].clone(), now());
                         },
                         Err(err) => ide.send(json!({
                             "type": "comm_rpc_reply",
@@ -573,13 +632,13 @@ impl CommRelay {
                 // The IDE closed a data explorer: free ark's view of the table.
                 Some("comm_close") => {
                     if self.state().data_comms.remove(comm_id) {
-                        let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
+                        let _ = kernel.comm_close(comm_id);
                     }
                 },
                 // The IDE dropped the plot from its history: free ark's recording.
                 // Only a plot ark still has, as `comm_close` checks for data explorers.
                 Some("plot_close") if self.state().plot_comms.remove(comm_id) => {
-                    let _ = client.send(Channel::Shell, "comm_close", json!({ "comm_id": comm_id, "data": {} }));
+                    let _ = kernel.comm_close(comm_id);
                 },
                 _ => {},
             }
@@ -1158,5 +1217,197 @@ mod expiry_tests {
         assert_eq!((reply["type"].as_str(), reply["found"].as_bool()), (Some("help_topic_reply"), Some(false)));
         assert!(reply["error"].is_object());
         assert_eq!(expired_reply(&json!({ "type": "plot_close", "comm_id": "a" })), None);
+    }
+
+    #[derive(Clone)]
+    struct FakeClock(Arc<Mutex<Instant>>);
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Instant::now())))
+        }
+
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+
+        fn advance(&self, delta: Duration) {
+            *self.0.lock().unwrap() += delta;
+        }
+
+        fn as_fn(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+            let clock = self.clone();
+            Arc::new(move || clock.now())
+        }
+    }
+
+    type SendHook = Box<dyn Fn(&str, &Value)>;
+
+    struct RecordingKernel {
+        sent: Mutex<Vec<(String, Value)>>,
+        on_send: SendHook,
+    }
+
+    impl RecordingKernel {
+        fn new(on_send: impl Fn(&str, &Value) + 'static) -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                on_send: Box::new(on_send),
+            }
+        }
+
+        fn sent(&self) -> Vec<(String, Value)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl KernelDispatch for RecordingKernel {
+        fn comm_msg(&self, comm_id: &str, data: Value) -> Result<String> {
+            (self.on_send)(comm_id, &data);
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((comm_id.to_string(), data));
+            Ok(format!("msg-{}", sent.len()))
+        }
+
+        fn comm_close(&self, comm_id: &str) -> Result<String> {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((comm_id.to_string(), json!({ "method": "comm_close" })));
+            Ok(format!("close-{}", sent.len()))
+        }
+    }
+
+    fn timed_ide(
+        clock: &FakeClock,
+    ) -> (Arc<Ide>, CommRelay, std::net::TcpStream, std::sync::mpsc::Receiver<Value>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (srv_tx, srv_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let write_half = stream.try_clone().unwrap();
+            let _ = srv_tx.send(write_half);
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { return };
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["type"] != "hello" {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
+        let ide = Ide::connect_with_options(
+            port,
+            "token",
+            Arc::new(AtomicBool::new(false)),
+            clock.as_fn(),
+            crate::ide::DEFAULT_QUEUE_ITEMS,
+            crate::ide::DEFAULT_QUEUE_BYTES,
+            crate::ide::DEFAULT_STALL_TIMEOUT,
+        )
+        .unwrap();
+        let to_console = srv_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let relay = CommRelay::new(Some(ide.clone()));
+        (ide, relay, to_console, rx)
+    }
+
+    fn push_from_ide(stream: &mut std::net::TcpStream, ide: &Ide, messages: &[Value]) {
+        use std::io::Write as _;
+        for msg in messages {
+            stream.write_all((msg.to_string() + "\n").as_bytes()).unwrap();
+        }
+        stream
+            .write_all((json!({ "type": "fifo_marker" }).to_string() + "\n").as_bytes())
+            .unwrap();
+        stream.flush().unwrap();
+        for _ in 0..500 {
+            if ide.take_events().iter().any(|m| m["type"] == "fifo_marker") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("IDE reader did not receive FIFO marker");
+    }
+
+    #[test]
+    fn queued_request_expired_before_first_drain_never_sends() {
+        let clock = FakeClock::new();
+        let (ide, relay, mut to_console, replies) = timed_ide(&clock);
+        relay.set_variables_comm("vars");
+
+        // Received at t0 with a 10 ms budget, then sits queued for 40 ms before the first pump pass.
+        push_from_ide(
+            &mut to_console,
+            &ide,
+            &[json!({
+                "type": "comm_rpc",
+                "id": 1,
+                "comm": "variables",
+                "method": "clear",
+                "timeout_ms": 10,
+            })],
+        );
+        clock.advance(Duration::from_millis(40));
+
+        let kernel = RecordingKernel::new(|_, _| {});
+        relay.relay_requests_with(&kernel, || clock.now());
+
+        assert!(kernel.sent().is_empty(), "expired request must not reach kernel: {:?}", kernel.sent());
+        let reply = replies.recv_timeout(Duration::from_secs(5)).expect("one expiry reply");
+        assert_eq!((reply["type"].as_str(), reply["id"].as_u64()), (Some("comm_rpc_reply"), Some(1)));
+        assert!(reply["error"]["message"].as_str().unwrap().contains("`clear` was not run"));
+
+        // Subsequent passes send neither a kernel message nor a duplicate expiry reply.
+        relay.expire_requests_at(clock.now());
+        relay.relay_requests_with(&kernel, || clock.now());
+        assert!(kernel.sent().is_empty());
+        assert!(replies.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+
+    #[test]
+    fn slow_earlier_operation_expires_later_request_before_send() {
+        let clock = FakeClock::new();
+        let (ide, relay, mut to_console, replies) = timed_ide(&clock);
+        relay.set_help_comm("help");
+        relay.set_variables_comm("vars");
+
+        // Both requests arrive at t0; neither is expired when the batch is drained at t0 + 5 ms.
+        push_from_ide(
+            &mut to_console,
+            &ide,
+            &[
+                json!({
+                    "type": "help_topic",
+                    "id": 10,
+                    "topic": "mean",
+                    "timeout_ms": 100,
+                }),
+                json!({
+                    "type": "comm_rpc",
+                    "id": 11,
+                    "comm": "variables",
+                    "method": "delete",
+                    "params": { "names": ["x"] },
+                    "timeout_ms": 20,
+                }),
+            ],
+        );
+        clock.advance(Duration::from_millis(5));
+
+        let send_clock = clock.clone();
+        let kernel = RecordingKernel::new(move |comm, _| {
+            if comm == "help" {
+                send_clock.advance(Duration::from_millis(25));
+            }
+        });
+        relay.relay_requests_with(&kernel, || clock.now());
+
+        let sent = kernel.sent();
+        assert_eq!(sent.len(), 1, "only the first request should be sent: {sent:?}");
+        assert_eq!(sent[0].0, "help");
+        let reply = replies.recv_timeout(Duration::from_secs(5)).expect("one expiry reply");
+        assert_eq!((reply["type"].as_str(), reply["id"].as_u64()), (Some("comm_rpc_reply"), Some(11)));
+        assert!(reply["error"]["message"].as_str().unwrap().contains("`delete` was not run"));
+        assert!(replies.recv_timeout(Duration::from_millis(150)).is_err());
     }
 }
