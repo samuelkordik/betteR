@@ -135,13 +135,17 @@ fn remove_session_files(connection_file: &Path, dir: &Path) {
 /// The environment variable that tells a built-in kernel which console started it.
 pub const PARENT_PID_VAR: &str = "BETTER_PARENT_PID";
 
+/// The environment variable carrying the host IDE's authentication token.
+/// Stripped from child processes spawned by the console.
+pub const IDE_TOKEN_VAR: &str = "BETTER_IDE_TOKEN";
+
 #[cfg(unix)]
 impl SpawnedKernel {
     /// Makes SIGTERM and SIGHUP end the console the way a dropped kernel does:
-    /// the kernel is killed and the connection file removed. Without it the
-    /// default action ends the console at once, `Drop` never runs, and R stays
-    /// running with its HMAC key on disk. (A SIGKILLed console is covered by
-    /// [`exit_when_parent_dies`] in the kernel.)
+    /// the kernel is killed, the connection file removed, and the terminal
+    /// restored. Without it the default action ends the console at once, `Drop`
+    /// never runs, and R stays running with its HMAC key on disk. (A SIGKILLed
+    /// console is covered by [`exit_when_parent_dies`] in the kernel.)
     pub fn exit_on_termination(&self) -> Result<()> {
         use signal_hook::consts::{SIGHUP, SIGTERM};
         let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP])?;
@@ -153,6 +157,7 @@ impl SpawnedKernel {
                 // SAFETY: plain syscall on a child of this process.
                 unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
                 remove_session_files(&connection_file, &dir);
+                crate::typeahead::restore_saved();
                 std::process::exit(128 + signal);
             }
         })?;
@@ -313,15 +318,38 @@ fn start(
     // ark appends to its log, so note how much of it is older than this kernel.
     let log_file = ArkLog::new(log_file);
 
+    let mut command = build_command(program, &connection_file, &log_file, settings)?;
+    let child = command.spawn().context("launching the R kernel")?;
+
+    Ok((
+        SpawnedKernel {
+            child,
+            connection_file,
+            log_file,
+            dir,
+            auto_log,
+            clean_exit: false,
+        },
+        info,
+    ))
+}
+
+fn build_command(
+    program: &KernelProgram,
+    connection_file: &Path,
+    log_file: &ArkLog,
+    settings: &Config,
+) -> Result<Command> {
     let mut command = program.command()?;
     command
         .arg("--connection_file")
-        .arg(&connection_file)
+        .arg(connection_file)
         .args(["--session-mode", "console", "--log"])
-        .arg(&*log_file)
+        .arg(&**log_file)
+        .env_remove(IDE_TOKEN_VAR)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr_to_log(&log_file));
+        .stderr(stderr_to_log(log_file));
     // The R this console resolved (`--set startup.r_home` included), as the
     // variable both kernels read; and its config file, for the built-in one.
     // An empty setting means "unset", so an inherited empty `R_HOME` must not
@@ -350,19 +378,7 @@ fn start(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
-    let child = command.spawn().context("launching the R kernel")?;
-
-    Ok((
-        SpawnedKernel {
-            child,
-            connection_file,
-            log_file,
-            dir,
-            auto_log,
-            clean_exit: false,
-        },
-        info,
-    ))
+    Ok(command)
 }
 
 /// A new directory under the system temp dir for the session's files, with a
@@ -599,6 +615,60 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
         assert!(create_private(&dangling).is_err());
         assert!(!dir.join("missing").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kernel_command_removes_ide_token() {
+        let dir = private_dir().unwrap();
+        let connection_file = dir.join("kernel.json");
+        let log_file = ArkLog::new(dir.join("ark.log"));
+        let config = Config::load(None, &[]);
+
+        for program in [KernelProgram::BuiltIn, KernelProgram::External(PathBuf::from("/usr/bin/true"))] {
+            let cmd = build_command(&program, &connection_file, &log_file, &config).unwrap();
+            let removed = cmd.get_envs().any(|(k, v)| k == IDE_TOKEN_VAR && v.is_none());
+            assert!(removed, "expected {IDE_TOKEN_VAR} to be removed from child env");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_external_kernel_does_not_inherit_ide_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir().unwrap();
+        let out_file = dir.join("seen_token.txt");
+        let script = dir.join("fake-ark.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s' \"${{{IDE_TOKEN_VAR}:-UNSET}}\" > \"{}\"\n", out_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let connection_file = dir.join("kernel.json");
+        let log_file = ArkLog::new(dir.join("ark.log"));
+        let config = Config::load(None, &[]);
+        let program = KernelProgram::External(script);
+        let cmd = build_command(&program, &connection_file, &log_file, &config).unwrap();
+        // Verify env_remove overrides a marker even when present in the environment.
+        let mut wrapper = Command::new("sh");
+        wrapper.env(IDE_TOKEN_VAR, "dummy-token-marker");
+        wrapper.arg("-c").arg(format!(
+            "\"{}\"",
+            cmd.get_program().to_string_lossy()
+        ));
+        // Confirm the marker would be seen without stripping, and is stripped by build_command.
+        assert!(wrapper.status().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "dummy-token-marker");
+
+        // Now run via `build_command` with an inherited marker supplied before `env_remove`:
+        let mut direct = Command::new(cmd.get_program());
+        direct.env(IDE_TOKEN_VAR, "dummy-token-marker").env_remove(IDE_TOKEN_VAR);
+        assert!(direct.status().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "UNSET");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

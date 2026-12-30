@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Stop piped scripts on output errors and keep memory usage bounded for long lines.
+- Respect Ctrl-C between expressions and restore Unix terminal settings on termination.
+- Create new Unix history files with owner-only permissions and keep the IDE token out of child processes.
+- Skip expired IDE requests, bound stalled connection waits and close abandoned server comms.
+- Update signature help when earlier argument names change and handle punctuation inside R infix operators.
+
 ## [0.3.0] - 2026-12-23
 
 ### Features

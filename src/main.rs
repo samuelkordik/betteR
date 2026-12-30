@@ -218,6 +218,18 @@ fn run() -> Result<i32> {
         ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
     }
 
+    // Checked before launching or connecting, so a missing token fails fast and clearly.
+    let ide = match args.ide_port {
+        Some(port) => {
+            let token = std::env::var(kernel::IDE_TOKEN_VAR)
+                .ok()
+                .filter(|t| !t.is_empty())
+                .context("--ide needs the IDE's token in the BETTER_IDE_TOKEN environment variable")?;
+            Some((port, token))
+        },
+        None => None,
+    };
+
     let (info, origin) = match &args.connection_file {
         Some(path) => (ConnectionInfo::read(path)?, Origin::Attached(path.clone())),
         None => {
@@ -228,21 +240,14 @@ fn run() -> Result<i32> {
             (info, Origin::Spawned(kernel))
         },
     };
-    // Checked before connecting, so a missing token fails fast and clearly.
-    let ide = match args.ide_port {
-        Some(port) => {
-            let token = std::env::var("BETTER_IDE_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty())
-                .context("--ide needs the IDE's token in the BETTER_IDE_TOKEN environment variable")?;
-            Some((port, token))
-        },
-        None => None,
-    };
     let client = KernelClient::connect(&info)?;
     // From before the banner, so keys typed as soon as it shows are kept too.
     #[cfg(unix)]
     let _typeahead = typeahead::Typeahead::keep();
+    #[cfg(unix)]
+    if matches!(origin, Origin::Attached(_)) && _typeahead.is_some() {
+        typeahead::restore_on_termination()?;
+    }
     let mut repl = Repl::start(client, origin, mode, settings, interrupted, ide)?;
 
     match script {

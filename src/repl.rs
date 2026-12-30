@@ -202,6 +202,14 @@ pub struct Repl {
     plots: Arc<CommRelay>,
     image_protocol: Option<ImageProtocol>,
     settings: Config,
+    /// Bounded drain window after `execute_reply` when its IOPub `idle` hasn't arrived.
+    idle_drain_timeout: Duration,
+    /// Bounded wait for a read-only `kernel_info_request` resync probe after a lost idle.
+    idle_resync_timeout: Duration,
+    #[cfg(test)]
+    between_chunks_hook: Option<Box<dyn FnMut(usize)>>,
+    #[cfg(test)]
+    during_send_hook: Option<Box<dyn FnMut()>>,
 }
 
 /// Interactive mode's line editors.
@@ -228,6 +236,21 @@ struct EditorFactory {
     wake: Arc<AtomicBool>,
 }
 
+/// Maximum bytes of an incomplete output line kept in interactive mode for
+/// redrawing ahead of an input prompt (`cat("Name? "); readline("")`).
+const MAX_PARTIAL_LINE_BYTES: usize = 4096;
+
+/// Where [`Screen`] writes output. `Custom` is used by unit tests to inject
+/// failing or recording writers without touching process stdio.
+enum OutputSink {
+    Stdio,
+    #[cfg(test)]
+    Custom {
+        out: Box<dyn Write + Send>,
+        err: Box<dyn Write + Send>,
+    },
+}
+
 /// The console's output to the terminal (or to stdout and stderr in piped
 /// mode): the line being written, R's held debugger lines, and the prompt
 /// left on screen after yielding mid-edit, which output has to erase first.
@@ -238,13 +261,21 @@ struct Screen {
     /// Paint stdout / stderr: only when it is a terminal and `NO_COLOR` is unset.
     color_out: bool,
     color_err: bool,
-    /// Text written since the last newline, so input prompts can continue it.
+    /// Something has been written since the last newline.
+    has_partial_line: bool,
+    /// Interactive only: text written since the last newline (bounded to
+    /// [`MAX_PARTIAL_LINE_BYTES`]), so input prompts can continue it.
     partial_line: String,
-    /// `partial_line` was written to stderr (piped mode), so a newline closing
-    /// it goes there too.
+    /// Interactive only: the current incomplete line exceeded
+    /// [`MAX_PARTIAL_LINE_BYTES`], so it won't be redrawn ahead of a prompt.
+    partial_truncated: bool,
+    /// The incomplete line was written to stderr (piped mode), so a newline
+    /// closing it goes there too.
     partial_on_stderr: bool,
     /// Stdout's reader has gone away (`better < s.R | head`); the script stops.
     pipe_closed: bool,
+    /// First non-`BrokenPipe` error writing or flushing stdout.
+    stdout_error: Option<std::io::Error>,
     /// Output starting with one of R's debugger lines (`Called from:`, `debug
     /// at`, ...), held until the prompt shows whether R really stopped in
     /// the browser, and since when.
@@ -254,6 +285,7 @@ struct Screen {
     /// Something was printed over that prompt since, so the editor must draw
     /// a new one (see `new_prompt_after_output`).
     prompt_overwritten: bool,
+    sink: OutputSink,
 }
 
 /// A prompt as the line editor left it drawn when it yielded.
@@ -341,6 +373,25 @@ struct Queued {
     code: String,
     location: Option<Value>,
     remember: bool,
+}
+
+/// How long to keep draining IOPub after `execute_reply` when its matching
+/// `status: idle` hasn't arrived yet.
+const IDLE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long to wait for a read-only `kernel_info_request` resync probe when an
+/// execution's IOPub `idle` event was lost.
+const IDLE_RESYNC_TIMEOUT: Duration = Duration::from_secs(1);
+
+enum IdleSync {
+    /// The original request's own `status: idle` arrived.
+    OriginalIdle,
+    /// Original `idle` was lost, but a read-only `kernel_info_request`
+    /// completed on both Shell and IOPub.
+    Resynchronized,
+    /// Original `idle` was lost and the read-only probe did not observe an
+    /// IOPub `idle` within the bounded wait.
+    Uncertain,
 }
 
 enum Outcome {
@@ -478,6 +529,12 @@ impl Repl {
             // Escapes drawn into a file or pipe would corrupt it.
             image_protocol: if std::io::stdout().is_terminal() { detect_image_protocol(settings.inline_plots()) } else { None },
             settings,
+            idle_drain_timeout: IDLE_DRAIN_TIMEOUT,
+            idle_resync_timeout: IDLE_RESYNC_TIMEOUT,
+            #[cfg(test)]
+            between_chunks_hook: None,
+            #[cfg(test)]
+            during_send_hook: None,
         };
         let (info, backend) = match repl.connect_session() {
             Ok(started) => started,
@@ -698,12 +755,9 @@ impl EditorFactory {
             // How often reedline checks the completer's pause timer between keys.
             editor = editor.with_poll_interval(Duration::from_millis(20));
         }
-        if settings.history_size() == 0 {
-            // No history, and the file is left alone (a file-backed history
-            // of size 0 would empty it).
-            editor = editor.with_history(Box::new(FileBackedHistory::new(0)?));
-        } else if let Some(path) = history_path() {
-            let (history, warning) = open_history(settings.history_size(), path);
+        let history_dest = (settings.history_size() > 0).then(history_path).flatten();
+        if settings.history_size() == 0 || history_dest.is_some() {
+            let (history, warning) = init_history(settings.history_size(), history_dest)?;
             if let Some(warning) = warning {
                 // The editor is rebuilt after every run; say so once.
                 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -1143,7 +1197,7 @@ impl Repl {
     /// Returns the console's exit code: the session's own when it isn't 0
     /// (`q(status = N)`, or 1 for a crash or a stopped R), else 130 if Ctrl-C
     /// interrupted the script (`STATUS_CONTROL_C_EXIT` on Windows), 1 on an R
-    /// error, or 0.
+    /// or stdout write error, or 0.
     pub fn run_script(&mut self, code: &str) -> Result<i32> {
         let result = self.execute_all(code, None, false);
         self.screen.finish_line();
@@ -1151,6 +1205,10 @@ impl Repl {
         if self.screen.pipe_closed {
             // Quiet and successful, as for any filter whose reader left.
             return Ok(0);
+        }
+        if let Some(err) = self.screen.stdout_error.take() {
+            eprintln!("better: failed writing standard output: {err}");
+            return Ok(if session != 0 { session } else { 1 });
         }
         let script = match result? {
             Outcome::Done { interrupted: true, .. } => INTERRUPTED_EXIT_CODE,
@@ -1163,14 +1221,30 @@ impl Repl {
     /// Runs each top-level expression in turn. `echo` shows each one after the
     /// prompt first, for code that wasn't typed here.
     fn execute_all(&mut self, code: &str, location: Option<&Value>, echo: bool) -> Result<Outcome> {
+        if self.interrupted.swap(false, Ordering::SeqCst) {
+            return Ok(Outcome::Done { error: false, interrupted: true });
+        }
+        let chunks = split_top_level(code);
         let mut last = Outcome::Done { error: false, interrupted: false };
-        for chunk in split_top_level(code) {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if idx > 0 {
+                #[cfg(test)]
+                if let Some(hook) = self.between_chunks_hook.as_mut() {
+                    hook(idx);
+                }
+            }
+            if self.screen.output_stopped() {
+                break;
+            }
+            if self.interrupted.swap(false, Ordering::SeqCst) {
+                return Ok(Outcome::Done { error: false, interrupted: true });
+            }
             if echo {
                 self.echo(&chunk.text);
             }
             let location = location.map(|l| chunk_location(l, &chunk));
             last = self.execute(&chunk.text, location)?;
-            if !matches!(last, Outcome::Done { error: false, interrupted: false }) {
+            if !matches!(last, Outcome::Done { error: false, interrupted: false }) || self.screen.output_stopped() {
                 break;
             }
         }
@@ -1195,49 +1269,158 @@ impl Repl {
         }
         // Whatever the idle pump gathered while this was typed happened first.
         self.handle_idle_inbox();
+        // Check for cancellation right before dispatch, consume it once, and
+        // do not clear after send so interrupts arriving during send survive.
+        if self.interrupted.swap(false, Ordering::SeqCst) {
+            return Ok(Outcome::Done { error: false, interrupted: true });
+        }
         let msg_id = client.send(Channel::Shell, "execute_request", request)?;
-        self.interrupted.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(hook) = self.during_send_hook.as_mut() {
+            hook();
+        }
         let (mut idle, mut reply) = (false, None::<Value>);
+        let mut reply_at: Option<Instant> = None;
+        let mut last_ours_iopub: Option<Instant> = None;
         let mut interrupted = false;
+        let mut lost_idle: Option<IdleSync> = None;
 
         while !(idle && reply.is_some()) {
             if self.interrupted.swap(false, Ordering::SeqCst) {
                 interrupted = true;
+                if reply.is_some() {
+                    // Execution already finished on Shell; waiting longer for a
+                    // missing idle notification cannot help.
+                    lost_idle = Some(IdleSync::Uncertain);
+                    break;
+                }
                 client.send(Channel::Control, "interrupt_request", json!({}))?;
             }
             if self.kernel_gone_with(&client) {
                 return Ok(Outcome::KernelGone);
             }
-            if self.screen.pipe_closed {
-                // Nobody reads the output any more: stop R's code, and let the
-                // caller shut down gracefully.
-                client.send(Channel::Control, "interrupt_request", json!({}))?;
+            if self.screen.output_stopped() {
+                // Nobody reads the output any more, or stdout failed: stop R's
+                // code, and let the caller shut down gracefully.
+                if reply.is_none() {
+                    client.send(Channel::Control, "interrupt_request", json!({}))?;
+                }
                 return Ok(Outcome::Done { error: false, interrupted: true });
             }
             if self.screen.held_debug.expired(Instant::now()) {
                 self.screen.release_debug(false);
             }
+            let poll_timeout = if let Some(replied) = reply_at {
+                let now = Instant::now();
+                let quiet_since = last_ours_iopub.unwrap_or(replied).max(replied);
+                let max_drain = self.idle_drain_timeout.saturating_mul(3);
+                let quiet_left = self.idle_drain_timeout.saturating_sub(now.duration_since(quiet_since));
+                let total_left = max_drain.saturating_sub(now.duration_since(replied));
+                let remaining = quiet_left.min(total_left);
+                if remaining.is_zero() {
+                    match self.resync_after_lost_idle(&client, &msg_id)? {
+                        IdleSync::OriginalIdle => {},
+                        other => {
+                            if self.kernel_gone_with(&client) {
+                                return Ok(Outcome::KernelGone);
+                            }
+                            lost_idle = Some(other);
+                        },
+                    }
+                    break;
+                }
+                remaining.min(Duration::from_millis(100))
+            } else {
+                Duration::from_millis(100)
+            };
             let channels = [Channel::Iopub, Channel::Stdin, Channel::Shell, Channel::Control];
-            let Some((channel, msg)) = client.poll(&channels, Duration::from_millis(100))? else {
+            let Some((channel, msg)) = client.poll(&channels, poll_timeout)? else {
                 continue;
             };
             let ours = msg.parent_id() == Some(msg_id.as_str());
             match (channel, msg.msg_type()) {
                 (Channel::Iopub, "status") if ours => {
+                    last_ours_iopub = Some(Instant::now());
                     idle = msg.content["execution_state"] == "idle";
                 },
-                (Channel::Iopub, _) => self.handle_iopub(&msg),
+                (Channel::Iopub, _) => {
+                    if ours {
+                        last_ours_iopub = Some(Instant::now());
+                    }
+                    self.handle_iopub(&msg);
+                },
                 (Channel::Stdin, "input_request") => interrupted |= self.handle_input_request(&client, &msg)?,
                 (Channel::Stdin, "rpc_request") => self.handle_rpc_request(&client, &msg)?,
-                (Channel::Shell, "execute_reply") if ours => reply = Some(msg.content),
+                (Channel::Shell, "execute_reply") if ours => {
+                    reply = Some(msg.content);
+                    reply_at.get_or_insert_with(Instant::now);
+                },
                 _ => {},
             }
         }
+        // Catch an interrupt that arrived after the last loop check while the
+        // final message was being processed.
+        interrupted |= self.interrupted.swap(false, Ordering::SeqCst);
         self.generation.advance();
         // The prompt R stopped at (from the UI comm) settles any held debugger lines.
         self.screen.release_debug(self.prompt.is_browser());
-        let error = reply.is_some_and(|r| r["status"] != "ok");
+        if let Some(sync) = &lost_idle {
+            let note = match sync {
+                IdleSync::Resynchronized => {
+                    "[warning: kernel finished executing, but its IOPub idle notification was lost (resynchronized; output may be incomplete)]"
+                },
+                IdleSync::Uncertain | IdleSync::OriginalIdle => {
+                    "[warning: kernel finished executing, but its IOPub idle notification was lost; output and session state may be incomplete]"
+                },
+            };
+            self.screen.finish_line();
+            self.screen.write(note, Some(Color::Yellow.normal()));
+            self.screen.finish_line();
+        }
+        let error = reply.is_some_and(|r| r["status"] != "ok") || lost_idle.is_some();
         Ok(Outcome::Done { error, interrupted })
+    }
+
+    /// When `execute_reply` arrived without its matching IOPub `status: idle`,
+    /// send one read-only
+    /// `kernel_info_request` (never repeating user code) to check whether IOPub
+    /// is still delivering events.
+    fn resync_after_lost_idle(&mut self, client: &KernelClient, orig_msg_id: &str) -> Result<IdleSync> {
+        let probe_id = client.send(Channel::Shell, "kernel_info_request", json!({}))?;
+        let deadline = Instant::now() + self.idle_resync_timeout;
+        let (mut probe_reply, mut probe_idle) = (false, false);
+        loop {
+            if self.interrupted.load(Ordering::SeqCst) || self.kernel_gone_with(client) {
+                return Ok(IdleSync::Uncertain);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(IdleSync::Uncertain);
+            }
+            let Some((channel, msg)) = client.poll(&[Channel::Iopub, Channel::Shell], remaining.min(Duration::from_millis(50)))? else {
+                continue;
+            };
+            match (channel, msg.msg_type()) {
+                (Channel::Iopub, "status") if msg.parent_id() == Some(orig_msg_id) => {
+                    if msg.content["execution_state"] == "idle" {
+                        return Ok(IdleSync::OriginalIdle);
+                    }
+                },
+                (Channel::Iopub, "status") if msg.parent_id() == Some(probe_id.as_str()) => {
+                    if msg.content["execution_state"] == "idle" {
+                        probe_idle = true;
+                    }
+                },
+                (Channel::Iopub, _) => self.handle_iopub(&msg),
+                (Channel::Shell, "kernel_info_reply") if msg.parent_id() == Some(probe_id.as_str()) => {
+                    probe_reply = true;
+                },
+                _ => {},
+            }
+            if probe_reply && probe_idle {
+                return Ok(IdleSync::Resynchronized);
+            }
+        }
     }
 
     fn handle_iopub(&mut self, msg: &Message) {
@@ -1357,15 +1540,17 @@ impl Repl {
         let prompt = msg.content["prompt"].as_str().unwrap_or_default();
         let password = msg.content["password"].as_bool().unwrap_or(false);
         self.screen.release_debug(false);
-        // Re-draw any partial output line (e.g. `cat("Name? ")`) as part of the prompt.
-        let full_prompt = format!("{}{}", std::mem::take(&mut self.screen.partial_line), prompt);
+        // Re-draw any bounded partial output line (e.g. `cat("Name? ")`) as part of the prompt.
+        let (full_prompt, redraw) = self.screen.take_input_prompt(prompt);
         // Piped mode has no editor to redraw it: the prompt is output, and
         // is answered with an empty line.
         if !self.interactive() {
             if !full_prompt.is_empty() {
                 self.screen.emit(&format!("{full_prompt}\n"), None);
+            } else {
+                self.screen.finish_line();
             }
-        } else if !full_prompt.is_empty() {
+        } else if redraw {
             print!("\r\x1b[2K");
         }
 
@@ -1401,8 +1586,10 @@ impl Repl {
         let reply = if method == "ask_for_password" && self.editors.is_some() {
             let prompt = msg.content["params"]["prompt"].as_str().unwrap_or_default();
             self.screen.release_debug(false);
-            let full_prompt = format!("{}{}", std::mem::take(&mut self.screen.partial_line), prompt);
-            print!("\r\x1b[2K");
+            let (full_prompt, redraw) = self.screen.take_input_prompt(prompt);
+            if redraw {
+                print!("\r\x1b[2K");
+            }
             password_rpc_reply(read_password(&full_prompt)?)
         } else if method == "ask_for_password" {
             rpc_error_reply("`ask_for_password` needs a terminal to prompt on, and the console's input is piped")
@@ -1555,17 +1742,61 @@ impl Screen {
             mode,
             color_out: wants_color(&std::io::stdout()),
             color_err: wants_color(&std::io::stderr()),
+            has_partial_line: false,
             partial_line: String::new(),
+            partial_truncated: false,
             partial_on_stderr: false,
             pipe_closed: false,
+            stdout_error: None,
             held_debug: DebugHold::default(),
             drawn_prompt: None,
             prompt_overwritten: false,
+            sink: OutputSink::Stdio,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_writers(mode: Mode, out: Box<dyn Write + Send>, err: Box<dyn Write + Send>) -> Self {
+        Self {
+            mode,
+            color_out: false,
+            color_err: false,
+            has_partial_line: false,
+            partial_line: String::new(),
+            partial_truncated: false,
+            partial_on_stderr: false,
+            pipe_closed: false,
+            stdout_error: None,
+            held_debug: DebugHold::default(),
+            drawn_prompt: None,
+            prompt_overwritten: false,
+            sink: OutputSink::Custom { out, err },
         }
     }
 
     fn interactive(&self) -> bool {
         self.mode == Mode::Interactive
+    }
+
+    fn output_stopped(&self) -> bool {
+        self.pipe_closed || (!self.interactive() && self.stdout_error.is_some())
+    }
+
+    /// Prepares the prompt for `readline()` / `ask_for_password`. Returns the
+    /// prompt string and whether the current terminal line should be cleared
+    /// before drawing it.
+    fn take_input_prompt(&mut self, prompt: &str) -> (String, bool) {
+        if !self.interactive() {
+            return (prompt.to_string(), false);
+        }
+        if self.partial_truncated {
+            self.finish_line();
+            return (prompt.to_string(), false);
+        }
+        self.has_partial_line = false;
+        let full = format!("{}{}", std::mem::take(&mut self.partial_line), prompt);
+        let redraw = !full.is_empty();
+        (full, redraw)
     }
 
     /// Erases the prompt left on screen after yielding mid-edit: every row of
@@ -1599,7 +1830,7 @@ impl Screen {
     /// R's standard output. From a line that starts like a debugger line on,
     /// it's held until the prompt shows what it was.
     fn write_stdout(&mut self, text: &str) {
-        let now = self.partial_line.is_empty();
+        let now = !self.has_partial_line;
         let out = self.held_debug.feed(text, now, Instant::now());
         self.emit(&out, None);
     }
@@ -1632,40 +1863,95 @@ impl Screen {
         self.put(to_err, &painted);
         self.partial_on_stderr = to_err;
         match text.rfind('\n') {
-            Some(i) => self.partial_line = text[i + 1..].to_string(),
-            None => self.partial_line.push_str(text),
+            Some(i) => {
+                let tail = &text[i + 1..];
+                self.has_partial_line = !tail.is_empty();
+                self.partial_truncated = false;
+                self.partial_line.clear();
+                if self.interactive() && !tail.is_empty() {
+                    if tail.len() <= MAX_PARTIAL_LINE_BYTES {
+                        self.partial_line.push_str(tail);
+                    } else {
+                        self.partial_truncated = true;
+                    }
+                }
+            },
+            None => {
+                self.has_partial_line = true;
+                if self.interactive() && !self.partial_truncated {
+                    if self.partial_line.len() + text.len() <= MAX_PARTIAL_LINE_BYTES {
+                        self.partial_line.push_str(text);
+                    } else {
+                        self.partial_line.clear();
+                        self.partial_truncated = true;
+                    }
+                }
+            },
         }
     }
 
     fn finish_line(&mut self) {
-        if !self.partial_line.is_empty() {
+        if self.has_partial_line {
             self.put(self.partial_on_stderr, "\n");
+            self.has_partial_line = false;
+            self.partial_truncated = false;
             self.partial_line.clear();
         }
     }
 
     /// Writes and flushes to stdout or stderr. A closed stdout (`| head`) is
-    /// noted in `pipe_closed` instead of panicking; other failures are ignored.
+    /// noted in `pipe_closed` instead of panicking; the first other stdout
+    /// write/flush error is preserved in `stdout_error`.
     fn put(&mut self, to_err: bool, text: &str) {
-        let result = if to_err {
-            let mut out = std::io::stderr().lock();
-            write!(out, "{text}").and_then(|()| out.flush())
-        } else {
-            let mut out = std::io::stdout().lock();
-            write!(out, "{text}").and_then(|()| out.flush())
+        if !to_err && (self.pipe_closed || self.stdout_error.is_some()) {
+            return;
+        }
+        let result = match &mut self.sink {
+            OutputSink::Stdio => {
+                if to_err {
+                    let mut out = std::io::stderr().lock();
+                    write!(out, "{text}").and_then(|()| out.flush())
+                } else {
+                    let mut out = std::io::stdout().lock();
+                    write!(out, "{text}").and_then(|()| out.flush())
+                }
+            },
+            #[cfg(test)]
+            OutputSink::Custom { out, err } => {
+                let writer = if to_err { err.as_mut() } else { out.as_mut() };
+                write!(writer, "{text}").and_then(|()| writer.flush())
+            },
         };
-        if !to_err && result.is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) && !self.interactive() {
-            self.pipe_closed = true;
+        if !to_err
+            && let Err(err) = result
+        {
+            if err.kind() == std::io::ErrorKind::BrokenPipe && !self.interactive() {
+                self.pipe_closed = true;
+            } else if self.stdout_error.is_none() {
+                self.stdout_error = Some(err);
+            }
         }
     }
+}
+
+/// Builds the command to launch an external browser/viewer, stripping the host
+/// IDE token from its environment.
+fn launch_command(program: &str, args: &[String]) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_remove(crate::kernel::IDE_TOKEN_VAR)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
 
 /// Starts `program args` without waiting for it: a browser that isn't running
 /// yet stays in the foreground until its window closes, and must neither block
 /// the console nor read its keyboard. True if it started; a thread reaps it.
 fn launch(program: &str, args: &[String]) -> bool {
-    use std::process::{Command, Stdio};
-    match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    match launch_command(program, args).spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -1768,11 +2054,96 @@ fn terminal_width() -> u16 {
     crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
 }
 
+/// Creates any missing directories along `dir` with mode `0700` on Unix.
+/// Existing ancestor directories are left untouched.
+#[cfg(unix)]
+fn create_dir_all_private(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_all_private(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensures a new history file and any missing parent directories are created
+/// privately (`0700` / `0600` on Unix), and returns a warning if an existing
+/// history file is accessible to group or other users.
+fn prepare_history_file(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    create_dir_all_private(parent)?;
+                }
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true).mode(0o600);
+                match opts.open(path) {
+                    Ok(_) => return Ok(None),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+                    Err(e) => return Err(e),
+                }
+            },
+            Ok(_) => {},
+            Err(e) => return Err(e),
+        }
+        let meta = std::fs::metadata(path)?;
+        if meta.is_file() {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Ok(Some(format!(
+                    "history file {} has permissive permissions ({mode:04o}); consider `chmod 600`",
+                    path.display()
+                )));
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(None)
+    }
+}
+
+/// Initializes editor history, preserving the `size == 0` opt-out without
+/// touching the filesystem.
+fn init_history(size: usize, path: Option<PathBuf>) -> Result<(FileBackedHistory, Option<String>)> {
+    if size == 0 {
+        return Ok((FileBackedHistory::new(0)?, None));
+    }
+    match path {
+        Some(path) => Ok(open_history(size, path)),
+        None => Ok((FileBackedHistory::new(size)?, None)),
+    }
+}
+
 /// Opens the history file, or, if it can't be read or written (invalid UTF-8,
 /// no permission), an in-memory history for the session and a warning.
 fn open_history(size: usize, path: PathBuf) -> (FileBackedHistory, Option<String>) {
+    let perm_warning = match prepare_history_file(&path) {
+        Ok(warning) => warning,
+        Err(e) => {
+            return (
+                FileBackedHistory::new(size).expect("an in-memory history"),
+                Some(format!("history file {} can't be used ({e}); history won't be saved this session", path.display())),
+            );
+        },
+    };
     match FileBackedHistory::with_file(size, path.clone()) {
-        Ok(history) => (history, None),
+        Ok(history) => (history, perm_warning),
         Err(e) => (
             FileBackedHistory::new(size).expect("an in-memory history"),
             Some(format!("history file {} can't be used ({e}); history won't be saved this session", path.display())),
@@ -1784,9 +2155,7 @@ fn history_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("BETTER_HISTORY").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path));
     }
-    let dir = dirs::data_dir()?.join("better");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("history.txt"))
+    Some(dirs::data_dir()?.join("better").join("history.txt"))
 }
 
 /// Puts the terminal back out of raw mode when dropped, so an early return
@@ -2002,6 +2371,11 @@ mod tests {
         assert!(warning.is_some_and(|w| w.contains("bad.txt")));
         let good = dir.join("good.txt");
         std::fs::write(&good, "1 + 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(open_history(100, good).1.is_none());
         // A directory can't be opened as a file.
         assert!(open_history(100, dir.clone()).1.is_some());
@@ -2180,5 +2554,566 @@ mod tests {
         assert!(is_browser_prompt("Browse[12]> "));
         assert!(!is_browser_prompt("> "));
         assert!(!is_browser_prompt("Browse[]> "));
+    }
+
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        init_history, launch_command, CommRelay, Config, Generation, HistoryItem, KernelClient, Mode, Origin,
+        RHighlighter, RPrompt, Repl, Screen, INTERRUPTED_EXIT_CODE, MAX_PARTIAL_LINE_BYTES,
+    };
+    use crate::jupyter::ConnectionInfo;
+    use nu_ansi_term::Color;
+    use reedline::History;
+
+    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter {
+        fail_after: usize,
+        writes: usize,
+        kind: io::ErrorKind,
+        message: &'static str,
+    }
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes > self.fail_after {
+                return Err(io::Error::new(self.kind, self.message));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.writes > self.fail_after {
+                return Err(io::Error::new(self.kind, self.message));
+            }
+            Ok(())
+        }
+    }
+
+    struct FakeKernelConfig {
+        emit_stdout: bool,
+        drop_execute_idle: bool,
+        answer_resync_probe: bool,
+        delay_idle_ms: u64,
+        wait_for_interrupt: bool,
+    }
+
+    impl Default for FakeKernelConfig {
+        fn default() -> Self {
+            Self {
+                emit_stdout: false,
+                drop_execute_idle: false,
+                answer_resync_probe: true,
+                delay_idle_ms: 0,
+                wait_for_interrupt: false,
+            }
+        }
+    }
+
+    struct FakeKernel {
+        info: ConnectionInfo,
+        executed: Arc<Mutex<Vec<String>>>,
+        interrupts: Arc<AtomicUsize>,
+        ready_done: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for FakeKernel {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl FakeKernel {
+        fn start(cfg: FakeKernelConfig) -> Self {
+            let ctx = zmq::Context::new();
+            let shell = ctx.socket(zmq::ROUTER).unwrap();
+            let control = ctx.socket(zmq::ROUTER).unwrap();
+            let iopub = ctx.socket(zmq::PUB).unwrap();
+            let hb = ctx.socket(zmq::REP).unwrap();
+            for s in [&shell, &control, &iopub, &hb] {
+                s.set_linger(0).unwrap();
+                s.bind("tcp://127.0.0.1:*").unwrap();
+            }
+            let port = |s: &zmq::Socket| -> u16 {
+                s.get_last_endpoint().unwrap().unwrap().rsplit(':').next().unwrap().parse().unwrap()
+            };
+            let stdin_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let info = ConnectionInfo {
+                shell_port: port(&shell),
+                iopub_port: port(&iopub),
+                stdin_port,
+                control_port: port(&control),
+                hb_port: port(&hb),
+                ip: "127.0.0.1".into(),
+                key: String::new(),
+                transport: "tcp".into(),
+                signature_scheme: "hmac-sha256".into(),
+                kernel_name: None,
+            };
+
+            let executed = Arc::new(Mutex::new(Vec::new()));
+            let interrupts = Arc::new(AtomicUsize::new(0));
+            let ready_done = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            // Heartbeat responder so `client.is_alive()` stays true.
+            {
+                let stop = stop.clone();
+                let ctx_hb = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ctx = ctx_hb;
+                    while !stop.load(Ordering::SeqCst) {
+                        if matches!(hb.poll(zmq::POLLIN, 20), Ok(n) if n > 0)
+                            && hb.recv_bytes(0).is_ok()
+                        {
+                            let _ = hb.send("pong", 0);
+                        }
+                    }
+                });
+            }
+
+            let make_msg = |msg_type: &str, parent: &[u8], content: Value| -> Vec<Vec<u8>> {
+                let header = json!({ "msg_id": uuid::Uuid::new_v4().to_string(), "msg_type": msg_type });
+                vec![
+                    b"<IDS|MSG>".to_vec(),
+                    vec![],
+                    serde_json::to_vec(&header).unwrap(),
+                    parent.to_vec(),
+                    b"{}".to_vec(),
+                    serde_json::to_vec(&content).unwrap(),
+                ]
+            };
+
+            {
+                let executed = executed.clone();
+                let interrupts = interrupts.clone();
+                let ready_done = ready_done.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let _ctx = ctx;
+                    let delim = b"<IDS|MSG>".as_slice();
+                    while !stop.load(Ordering::SeqCst) {
+                        let mut items = [
+                            shell.as_poll_item(zmq::POLLIN),
+                            control.as_poll_item(zmq::POLLIN),
+                        ];
+                        if !matches!(zmq::poll(&mut items, 20), Ok(n) if n > 0) {
+                            continue;
+                        }
+                        if items[1].is_readable()
+                            && let Ok(frames) = control.recv_multipart(0)
+                            && let Some(d) = frames.iter().position(|f| f == delim)
+                        {
+                            let header: Value = serde_json::from_slice(&frames[d + 2]).unwrap_or_default();
+                            if header["msg_type"] == "interrupt_request" {
+                                interrupts.fetch_add(1, Ordering::SeqCst);
+                                let mut reply = vec![frames[0].clone()];
+                                reply.extend(make_msg("interrupt_reply", &frames[d + 2], json!({ "status": "ok" })));
+                                let _ = control.send_multipart(reply, 0);
+                            }
+                        }
+                        if items[0].is_readable()
+                            && let Ok(frames) = shell.recv_multipart(0)
+                            && let Some(d) = frames.iter().position(|f| f == delim)
+                        {
+                            let header: Value = serde_json::from_slice(&frames[d + 2]).unwrap_or_default();
+                            let content: Value = serde_json::from_slice(&frames[d + 5]).unwrap_or_default();
+                            let parent = &frames[d + 2];
+                            match header["msg_type"].as_str() {
+                                Some("kernel_info_request") => {
+                                    if !ready_done.load(Ordering::SeqCst) || cfg.answer_resync_probe {
+                                        let _ = iopub.send_multipart(make_msg("status", parent, json!({ "execution_state": "busy" })), 0);
+                                        let _ = iopub.send_multipart(make_msg("status", parent, json!({ "execution_state": "idle" })), 0);
+                                        let mut reply = vec![frames[0].clone()];
+                                        reply.extend(make_msg("kernel_info_reply", parent, json!({ "status": "ok" })));
+                                        let _ = shell.send_multipart(reply, 0);
+                                    }
+                                },
+                                Some("execute_request") => {
+                                    let code = content["code"].as_str().unwrap_or_default().to_string();
+                                    executed.lock().unwrap().push(code.clone());
+                                    if cfg.wait_for_interrupt {
+                                        let deadline = Instant::now() + Duration::from_secs(3);
+                                        while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                                            if matches!(control.poll(zmq::POLLIN, 20), Ok(n) if n > 0)
+                                                && let Ok(cframes) = control.recv_multipart(0)
+                                                && let Some(cd) = cframes.iter().position(|f| f == delim)
+                                            {
+                                                let cheader: Value = serde_json::from_slice(&cframes[cd + 2]).unwrap_or_default();
+                                                if cheader["msg_type"] == "interrupt_request" {
+                                                    interrupts.fetch_add(1, Ordering::SeqCst);
+                                                    let mut creply = vec![cframes[0].clone()];
+                                                    creply.extend(make_msg("interrupt_reply", &cframes[cd + 2], json!({ "status": "ok" })));
+                                                    let _ = control.send_multipart(creply, 0);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = iopub.send_multipart(make_msg("status", parent, json!({ "execution_state": "busy" })), 0);
+                                    if cfg.emit_stdout {
+                                        let _ = iopub.send_multipart(
+                                            make_msg("stream", parent, json!({ "name": "stdout", "text": format!("{code}\n") })),
+                                            0,
+                                        );
+                                    }
+                                    let mut reply = vec![frames[0].clone()];
+                                    reply.extend(make_msg("execute_reply", parent, json!({ "status": "ok" })));
+                                    let _ = shell.send_multipart(reply, 0);
+                                    if !cfg.drop_execute_idle {
+                                        if cfg.delay_idle_ms > 0 {
+                                            std::thread::sleep(Duration::from_millis(cfg.delay_idle_ms));
+                                        }
+                                        let _ = iopub.send_multipart(make_msg("status", parent, json!({ "execution_state": "idle" })), 0);
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                });
+            }
+
+            Self { info, executed, interrupts, ready_done, stop }
+        }
+
+        fn connect(&self) -> KernelClient {
+            let client = KernelClient::connect(&self.info).unwrap();
+            client.wait_ready(Some(Duration::from_secs(5)), || None, |_| {}).unwrap();
+            self.ready_done.store(true, Ordering::SeqCst);
+            client
+        }
+    }
+
+    fn test_repl(client: KernelClient, interrupted: Arc<AtomicBool>, screen: Screen) -> Repl {
+        Repl {
+            client: Arc::new(Mutex::new(client)),
+            editors: None,
+            prompt: RPrompt { input: "> ".into(), continuation: "+ ".into() },
+            origin: Origin::Attached(std::path::PathBuf::from("test.json")),
+            ui_comm: None,
+            interrupted,
+            screen,
+            width: 80,
+            ide: None,
+            dap_comm: None,
+            lsp_comm: None,
+            wake: Arc::new(AtomicBool::new(false)),
+            idle_inbox: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            queue: std::collections::VecDeque::new(),
+            generation: Generation::default(),
+            echo_highlighter: RHighlighter::new(),
+            running_typed_input: false,
+            plots: Arc::new(CommRelay::new(None)),
+            image_protocol: None,
+            settings: Config::load(None, &[]),
+            idle_drain_timeout: Duration::from_millis(80),
+            idle_resync_timeout: Duration::from_millis(120),
+            between_chunks_hook: None,
+            during_send_hook: None,
+        }
+    }
+
+    #[test]
+    fn screen_preserves_first_stdout_error_and_keeps_broken_pipe_separate() {
+        // Non-BrokenPipe error is preserved, first error wins, and stops piped output.
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(FailingWriter { fail_after: 0, writes: 0, kind: io::ErrorKind::WriteZero, message: "disk full" }),
+            Box::new(RecordingWriter(err_buf)),
+        );
+        screen.emit("first\n", None);
+        screen.emit("second\n", None);
+        assert!(!screen.pipe_closed);
+        assert!(screen.output_stopped());
+        let recorded = screen.stdout_error.as_ref().expect("stdout error recorded");
+        assert_eq!(recorded.kind(), io::ErrorKind::WriteZero);
+        assert!(recorded.to_string().contains("disk full"));
+
+        // BrokenPipe in piped mode sets `pipe_closed` without `stdout_error`.
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut pipe_screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(FailingWriter { fail_after: 0, writes: 0, kind: io::ErrorKind::BrokenPipe, message: "broken pipe" }),
+            Box::new(RecordingWriter(err_buf)),
+        );
+        pipe_screen.emit("hello\n", None);
+        assert!(pipe_screen.pipe_closed);
+        assert!(pipe_screen.stdout_error.is_none());
+        assert!(pipe_screen.output_stopped());
+    }
+
+    #[test]
+    fn run_script_stops_and_returns_nonzero_on_stdout_write_error() {
+        let kernel = FakeKernel::start(FakeKernelConfig { emit_stdout: true, ..Default::default() });
+        let client = kernel.connect();
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(FailingWriter { fail_after: 0, writes: 0, kind: io::ErrorKind::Other, message: "no space" }),
+            Box::new(RecordingWriter(err_buf)),
+        );
+        let mut repl = test_repl(client, Arc::new(AtomicBool::new(false)), screen);
+        let code = repl.run_script("first(); second(); third()").unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(*kernel.executed.lock().unwrap(), vec!["first()"]);
+    }
+
+    #[test]
+    fn run_script_keeps_zero_exit_for_broken_pipe() {
+        let kernel = FakeKernel::start(FakeKernelConfig { emit_stdout: true, ..Default::default() });
+        let client = kernel.connect();
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(FailingWriter { fail_after: 0, writes: 0, kind: io::ErrorKind::BrokenPipe, message: "pipe" }),
+            Box::new(RecordingWriter(err_buf)),
+        );
+        let mut repl = test_repl(client, Arc::new(AtomicBool::new(false)), screen);
+        let code = repl.run_script("first(); second()").unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(*kernel.executed.lock().unwrap(), vec!["first()"]);
+    }
+
+    #[test]
+    fn ctrl_c_between_expressions_skips_next_expression_and_exits_130() {
+        let kernel = FakeKernel::start(FakeKernelConfig::default());
+        let client = kernel.connect();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+        );
+        let mut repl = test_repl(client, interrupted.clone(), screen);
+
+        let enter_gap = Arc::new(Barrier::new(2));
+        let leave_gap = Arc::new(Barrier::new(2));
+        let t_enter = enter_gap.clone();
+        let t_leave = leave_gap.clone();
+        let t_flag = interrupted.clone();
+        let signaler = std::thread::spawn(move || {
+            t_enter.wait();
+            t_flag.store(true, Ordering::SeqCst);
+            t_leave.wait();
+        });
+
+        repl.between_chunks_hook = Some(Box::new(move |idx| {
+            if idx == 1 {
+                enter_gap.wait();
+                leave_gap.wait();
+            }
+        }));
+
+        let code = repl.run_script("first(); second(); third()").unwrap();
+        signaler.join().unwrap();
+        assert_eq!(code, INTERRUPTED_EXIT_CODE);
+        #[cfg(unix)]
+        assert_eq!(code, 130);
+        assert_eq!(*kernel.executed.lock().unwrap(), vec!["first()"]);
+    }
+
+    #[test]
+    fn ctrl_c_during_send_is_retained_and_interrupts_kernel() {
+        let kernel = FakeKernel::start(FakeKernelConfig { wait_for_interrupt: true, ..Default::default() });
+        let client = kernel.connect();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+        );
+        let mut repl = test_repl(client, interrupted.clone(), screen);
+
+        let enter_send = Arc::new(Barrier::new(2));
+        let leave_send = Arc::new(Barrier::new(2));
+        let t_enter = enter_send.clone();
+        let t_leave = leave_send.clone();
+        let t_flag = interrupted.clone();
+        let signaler = std::thread::spawn(move || {
+            t_enter.wait();
+            t_flag.store(true, Ordering::SeqCst);
+            t_leave.wait();
+        });
+
+        repl.during_send_hook = Some(Box::new(move || {
+            enter_send.wait();
+            leave_send.wait();
+        }));
+
+        let code = repl.run_script("first(); second()").unwrap();
+        signaler.join().unwrap();
+        assert_eq!(code, INTERRUPTED_EXIT_CODE);
+        assert_eq!(kernel.interrupts.load(Ordering::SeqCst), 1);
+        assert_eq!(*kernel.executed.lock().unwrap(), vec!["first()"]);
+    }
+
+    #[test]
+    fn lost_idle_with_live_heartbeat_does_not_hang_or_repeat_code() {
+        // Case 1: kernel answers heartbeat + execute_reply, drops idle, and ignores probe.
+        let kernel = FakeKernel::start(FakeKernelConfig {
+            drop_execute_idle: true,
+            answer_resync_probe: false,
+            ..Default::default()
+        });
+        let client = kernel.connect();
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let screen = Screen::with_writers(
+            Mode::Piped,
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(RecordingWriter(err_buf.clone())),
+        );
+        let mut repl = test_repl(client, Arc::new(AtomicBool::new(false)), screen);
+        let start = Instant::now();
+        let code = repl.run_script("once(); never_second()").unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3), "hung for {:?}", start.elapsed());
+        assert_eq!(code, 1);
+        assert!(repl.client.lock().unwrap().is_alive(), "heartbeat should still be alive");
+        assert_eq!(*kernel.executed.lock().unwrap(), vec!["once()"], "must never repeat code");
+        let stderr = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert!(stderr.contains("idle notification was lost"), "{stderr:?}");
+
+        // Case 2: kernel drops execute idle, but answers the read-only resync probe.
+        let kernel2 = FakeKernel::start(FakeKernelConfig {
+            drop_execute_idle: true,
+            answer_resync_probe: true,
+            ..Default::default()
+        });
+        let client2 = kernel2.connect();
+        let err_buf2 = Arc::new(Mutex::new(Vec::new()));
+        let screen2 = Screen::with_writers(
+            Mode::Piped,
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(RecordingWriter(err_buf2.clone())),
+        );
+        let mut repl2 = test_repl(client2, Arc::new(AtomicBool::new(false)), screen2);
+        let start2 = Instant::now();
+        let code2 = repl2.run_script("once_resync(); never_second()").unwrap();
+        assert!(start2.elapsed() < Duration::from_secs(3), "hung for {:?}", start2.elapsed());
+        assert_eq!(code2, 1);
+        assert_eq!(*kernel2.executed.lock().unwrap(), vec!["once_resync()"]);
+        let stderr2 = String::from_utf8(err_buf2.lock().unwrap().clone()).unwrap();
+        assert!(stderr2.contains("resynchronized"), "{stderr2:?}");
+
+        // Case 3: delayed idle arriving within the drain window succeeds cleanly.
+        let kernel3 = FakeKernel::start(FakeKernelConfig {
+            drop_execute_idle: false,
+            delay_idle_ms: 25,
+            ..Default::default()
+        });
+        let client3 = kernel3.connect();
+        let err_buf3 = Arc::new(Mutex::new(Vec::new()));
+        let screen3 = Screen::with_writers(
+            Mode::Piped,
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(RecordingWriter(err_buf3.clone())),
+        );
+        let mut repl3 = test_repl(client3, Arc::new(AtomicBool::new(false)), screen3);
+        let code3 = repl3.run_script("a(); b()").unwrap();
+        assert_eq!(code3, 0);
+        assert_eq!(*kernel3.executed.lock().unwrap(), vec!["a()", "b()"]);
+        assert!(err_buf3.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_is_created_privately_warns_when_permissive_and_respects_zero_size() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Custom nested path: created with 0700 dirs and 0600 file, no warning.
+        let custom = root.path().join("nested").join("sub").join("history.txt");
+        let (mut hist, warning) = open_history(100, custom.clone());
+        assert!(warning.is_none(), "unexpected warning: {warning:?}");
+        assert_eq!(std::fs::metadata(root.path().join("nested")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(custom.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&custom).unwrap().permissions().mode() & 0o777, 0o600);
+        // Saving an entry (as IDE selections do) preserves 0600 permissions.
+        hist.save(HistoryItem::from_command_line("secret <- 1")).unwrap();
+        drop(hist);
+        assert_eq!(std::fs::metadata(&custom).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 2. Existing permissive file warns, but still loads.
+        let permissive = root.path().join("world.txt");
+        std::fs::write(&permissive, "1 + 1\n").unwrap();
+        std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (hist, warning) = open_history(100, permissive.clone());
+        assert!(warning.as_deref().is_some_and(|w| w.contains("0644") && w.contains("chmod 600")), "{warning:?}");
+        drop(hist);
+
+        // 3. history.size = 0 opt-out creates neither directory nor file.
+        let disabled = root.path().join("never-created").join("history.txt");
+        let (_, warning) = init_history(0, Some(disabled.clone())).unwrap();
+        assert!(warning.is_none());
+        assert!(!disabled.exists());
+        assert!(!disabled.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn launch_command_strips_ide_token() {
+        let cmd = launch_command("xdg-open", &["https://example.invalid".into()]);
+        assert!(cmd.get_envs().any(|(k, v)| k == crate::kernel::IDE_TOKEN_VAR && v.is_none()));
+    }
+
+    #[test]
+    fn screen_bounds_retained_line_state_in_batch_and_interactive_modes() {
+        let chunk = "x".repeat(1024);
+
+        // Batch (piped) mode retains zero line bytes across arbitrarily many chunks,
+        // while still closing incomplete lines accurately on `finish_line`.
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut piped = Screen::with_writers(
+            Mode::Piped,
+            Box::new(RecordingWriter(out_buf.clone())),
+            Box::new(RecordingWriter(err_buf.clone())),
+        );
+        for _ in 0..256 {
+            piped.emit(&chunk, None);
+        }
+        assert_eq!(piped.partial_line.len(), 0);
+        assert_eq!(piped.partial_line.capacity(), 0);
+        assert!(piped.has_partial_line);
+        piped.finish_line();
+        assert!(!piped.has_partial_line);
+        assert!(out_buf.lock().unwrap().ends_with(b"\n"));
+
+        // Styled incomplete line in piped mode closes on stderr.
+        piped.emit("warn", Some(Color::Yellow.normal()));
+        assert!(piped.has_partial_line && piped.partial_on_stderr);
+        piped.finish_line();
+        assert_eq!(*err_buf.lock().unwrap(), b"warn\n");
+
+        // Interactive mode keeps short partial lines for prompt redraw, but bounds
+        // storage when an incomplete line grows beyond `MAX_PARTIAL_LINE_BYTES`.
+        let mut interactive = Screen::with_writers(
+            Mode::Interactive,
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+            Box::new(RecordingWriter(Arc::new(Mutex::new(Vec::new())))),
+        );
+        interactive.emit("Name? ", None);
+        assert_eq!(interactive.take_input_prompt(""), ("Name? ".to_string(), true));
+        for _ in 0..256 {
+            interactive.emit(&chunk, None);
+        }
+        assert!(interactive.partial_line.len() <= MAX_PARTIAL_LINE_BYTES);
+        assert!(interactive.partial_line.capacity() <= MAX_PARTIAL_LINE_BYTES);
+        assert!(interactive.partial_truncated);
+        assert_eq!(interactive.take_input_prompt("Prompt: "), ("Prompt: ".to_string(), false));
+        assert!(!interactive.has_partial_line);
     }
 }

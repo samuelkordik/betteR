@@ -775,6 +775,47 @@ def history_file():
           ANSI.sub("", t.raw))
     t.quit()
 
+    if not WINDOWS:
+        import stat
+        # New custom history path under a permissive umask is created privately (0700 dir, 0600 file).
+        priv_root = mkdtemp()
+        priv_hist = os.path.join(priv_root, "privdir", "history.txt")
+        old_umask = os.umask(0o022)
+        try:
+            t = Term(env={"BETTER_HISTORY": priv_hist})
+            ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
+            t.run("1 + 1")
+            t.quit()
+        finally:
+            os.umask(old_umask)
+        dir_mode = stat.S_IMODE(os.stat(os.path.dirname(priv_hist)).st_mode) if os.path.exists(os.path.dirname(priv_hist)) else None
+        file_mode = stat.S_IMODE(os.stat(priv_hist).st_mode) if os.path.exists(priv_hist) else None
+        check("new custom BETTER_HISTORY under umask 022 is private (0700 dir, 0600 file)",
+              ok and dir_mode == 0o700 and file_mode == 0o600, (oct(dir_mode) if dir_mode is not None else None,
+                                                                 oct(file_mode) if file_mode is not None else None))
+
+        # Existing permissive history file warns, but the session still works.
+        perm_hist = os.path.join(mkdtemp(), "permissive.txt")
+        with open(perm_hist, "w") as f:
+            f.write("1 + 1\n")
+        os.chmod(perm_hist, 0o644)
+        t = Term(env={"BETTER_HISTORY": perm_hist})
+        ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
+        out = ANSI.sub("", t.raw)
+        check("existing permissive history file warns about permissions",
+              ok and "permissive permissions" in out and "0644" in out, out)
+        t.quit()
+
+        # history.size = 0 opt-out does not create the history file or directory.
+        no_hist = os.path.join(mkdtemp(), "nohist", "history.txt")
+        t = Term(env={"BETTER_HISTORY": no_hist}, settings={**SETTINGS, "history.size": "0"})
+        ok = t.expect("Ctrl-D quits", READY, TOP, timeout=60)
+        t.run("1 + 1")
+        t.quit()
+        check("history.size = 0 does not create a history file or directory",
+              ok and not os.path.exists(no_hist) and not os.path.exists(os.path.dirname(no_hist)),
+              (os.path.exists(no_hist), os.path.exists(os.path.dirname(no_hist))))
+
 
 def rprofile_replay():
     """.Rprofile output replayed when attaching to a running kernel."""
@@ -1019,6 +1060,47 @@ def piped_streams():
         check("a closed stdout ends the run quietly, with status 0",
               p.wait(timeout=60) == 0 and b"panicked" not in err, err[-300:])
 
+        if os.path.exists("/dev/full"):
+            with open("/dev/full", "wb") as full:
+                r = subprocess.run(
+                    [BIN],
+                    input='print(42); cat("second-expr\\n", file = stderr())\n',
+                    stdout=full,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=120,
+                    env=isolated_env(),
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            check("stdout redirected to /dev/full fails nonzero with diagnostic and stops later expressions",
+                  r.returncode != 0 and "standard output" in r.stderr and "second-expr" not in r.stderr,
+                  (r.returncode, r.stderr[-400:]))
+
+        # Child processes (local kernel and external viewer) must not inherit BETTER_IDE_TOKEN.
+        marker = "dummy-ide-token-marker"
+        r = piped('cat("tok:", Sys.getenv("BETTER_IDE_TOKEN", unset = "UNSET"), "\\n")',
+                  env=isolated_env({"BETTER_IDE_TOKEN": marker}))
+        check("local kernel does not inherit BETTER_IDE_TOKEN",
+              r.returncode == 0 and "tok: UNSET" in r.stdout and marker not in r.stdout,
+              (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+
+        browser_dump = os.path.join(mkdtemp(), "browser_token.txt")
+        check_browser = os.path.join(os.path.dirname(browser_dump), "check_browser")
+        with open(check_browser, "w") as f:
+            f.write(f'#!/bin/sh\nprintf "%s" "${{BETTER_IDE_TOKEN:-UNSET}}" > "{browser_dump}"\n')
+        os.chmod(check_browser, 0o755)
+        t = Term(env={"BETTER_IDE_TOKEN": marker, "BROWSER": check_browser})
+        t.expect(READY, TOP, timeout=60)
+        ok, _ = t.run("?mean")
+        deadline = time.time() + 5
+        while time.time() < deadline and not os.path.exists(browser_dump):
+            time.sleep(0.1)
+        seen = read_text(browser_dump) if os.path.exists(browser_dump) else ""
+        check("external browser launch does not inherit BETTER_IDE_TOKEN",
+              ok and seen == "UNSET" and marker not in seen, repr(seen))
+        t.quit()
+
 
 def piped_last():
     """.Last in piped mode."""
@@ -1042,6 +1124,7 @@ def piped_sigint():
                              env=isolated_env())
         p.stdin.write('cat("started\\n"); Sys.sleep(30); cat("not interrupted\\n")\n')
         p.stdin.close()
+        p.stdin = None
         started = p.stdout.readline()
         time.sleep(0.5)
         p.send_signal(signal.SIGINT)
@@ -1118,6 +1201,59 @@ def killed_console():
             check(f"{sig.name} on the console ends R and removes the connection file",
                   ok and had_key and not process_alive(r_pid) and not left, (r_pid, left))
             t.p.p.close(force=True)
+
+        # SIGTERM must restore the PTY's original ECHO and ICANON attributes
+        # before any shell runs.
+        import pty, select, termios
+        master, slave = pty.openpty()
+        try:
+            before = termios.tcgetattr(slave)
+            before[3] |= termios.ECHO | termios.ICANON
+            termios.tcsetattr(slave, termios.TCSANOW, before)
+            before = termios.tcgetattr(slave)
+
+            env = isolated_env({"BETTER_HISTORY": os.path.join(mkdtemp(), "history.txt"), "BROWSER": FAKE_BROWSER})
+            proc = subprocess.Popen(
+                [BIN, "--set", "startup.inline_plots=iterm"],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                preexec_fn=os.setsid,
+                close_fds=True,
+            )
+            buf = ""
+            deadline = time.time() + 60
+            ready = False
+            while time.time() < deadline and proc.poll() is None:
+                rlist, _, _ = select.select([master], [], [], 0.1)
+                if not rlist:
+                    continue
+                try:
+                    data = os.read(master, 65536).decode("utf-8", errors="replace")
+                except OSError:
+                    break
+                for _ in range(data.count("\x1b[6n")):
+                    os.write(master, b"\x1b[1;1R")
+                for _ in range(data.count("\x1b[c")):
+                    os.write(master, b"\x1b[?62;22c")
+                buf += data
+                if re.search(READY, buf) and re.search(TOP, buf):
+                    ready = True
+                    break
+            during = termios.tcgetattr(slave)
+            os.kill(proc.pid, signal.SIGTERM)
+            status = proc.wait(timeout=15)
+            after = termios.tcgetattr(slave)
+            check("SIGTERM restores terminal ECHO and ICANON on the open PTY",
+                  ready and status == 143
+                  and (during[3] & (termios.ECHO | termios.ICANON)) == 0
+                  and (after[3] & (termios.ECHO | termios.ICANON)) == (before[3] & (termios.ECHO | termios.ICANON))
+                  and after[0] == before[0] and after[3] == before[3],
+                  (ready, status, hex(before[3]), hex(during[3]), hex(after[3])))
+        finally:
+            os.close(slave)
+            os.close(master)
 
 
 def hosted_slow_profile():
